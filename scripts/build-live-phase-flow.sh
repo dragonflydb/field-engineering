@@ -110,26 +110,6 @@ proc_create_body() {
     "$1" "$2" "$3" "$4"
 }
 
-# proc_config_body <id> <revision-version> <properties-json-members> <auto-terminated-json-members>
-# <properties-json-members> is the inside of the properties object ("k":"v",...) and
-# <auto-terminated-json-members> the inside of the array ("failure",...), so callers keep control
-# of which values are quoted strings and which are unquoted JSON null.
-# [extra-config-json-members] are further ProcessorConfigDTO fields (",\"retryCount\":10"), or nothing.
-proc_config_body() {
-  printf '{"revision":{"version":%s},"component":{"id":"%s","config":{"properties":{%s},"autoTerminatedRelationships":[%s]%s}}}' \
-    "$2" "$1" "$3" "$4" "${5:-}"
-}
-
-# conn_create_body <pg-id> <source-proc-id> <destination-id> <relationships-json-members> [destination-type]
-# [destination-type] is one of NiFi's ConnectableDTO types (PROCESSOR, FUNNEL, INPUT_PORT, ...) and
-# has to name what the destination id actually is, or NiFi rejects the connection. It defaults to
-# PROCESSOR so the three Live Phase connections below stay byte-for-byte what they always were;
-# only the reconciliation-signals queue, which ends at a funnel, passes anything else.
-conn_create_body() {
-  printf '{"revision":{"version":0},"component":{"source":{"id":"%s","groupId":"%s","type":"PROCESSOR"},"destination":{"id":"%s","groupId":"%s","type":"%s"},"selectedRelationships":[%s],"flowFileExpiration":"0 sec","backPressureObjectThreshold":10000,"backPressureDataSizeThreshold":"1 GB"}}' \
-    "$2" "$1" "$3" "$1" "${5:-PROCESSOR}" "$4"
-}
-
 # funnel_create_body <x> <y> - no name and no properties, because a funnel has none: NiFi's
 # FunnelDTO adds nothing to the id and position every component carries.
 funnel_create_body() {
@@ -414,49 +394,11 @@ if [[ "$NEEDS_WORK" != "true" ]]; then
   exit 0
 fi
 
-# pg-stop returns as soon as NiFi accepts the request, not once every processor has actually
-# finished transitioning, and NiFi refuses to add a connection to a running processor - so poll
-# the real state rather than assuming pg-stop completed synchronously (the same trap run-r2dfly.sh
-# hit with a property PUT rejected as "... while the Processor is running"). runStatus alone is
-# not enough: it flips to Stopped as soon as the scheduler stops issuing new triggers, but a
-# processor mid-onTrigger() keeps its activeThreadCount above 0 for a while after, and NiFi
-# rejects config/wiring changes while any thread is still active, independent of runStatus.
-wait_for_processors_stopped() {
-  local timeout="${1:-30}" waited=0 running threads rc
-  while true; do
-    # rc is checked explicitly rather than `|| true`'d away so a transient API failure reads as
-    # "couldn't tell this round, keep polling" instead of being indistinguishable from `running`
-    # legitimately coming back empty, which means "confirmed nothing running".
-    rc=0
-    running="$(nifi_api_get "process-groups/$PG_ID/processors" | py3 "
-import json, sys
-d = json.load(sys.stdin)
-print(','.join(p['component']['name'] for p in d['processors'] if p.get('status', {}).get('runStatus') == 'Running'))
-")" || rc=$?
-    threads="$(nifi_api_get "flow/process-groups/$PG_ID/status" | py3 "
-import json, sys
-d = json.load(sys.stdin)
-print(d['processGroupStatus']['aggregateSnapshot']['activeThreadCount'])
-")" || rc=$?
-    [[ $rc -eq 0 && -z "$running" && "$threads" == "0" ]] && return 0
-    if [[ "$waited" -ge "$timeout" ]]; then
-      if [[ $rc -ne 0 ]]; then
-        echo "warning: could not confirm processor status after ${timeout}s (NiFi API call failing) - proceeding anyway" >&2
-      else
-        echo "warning: still running after ${timeout}s: running=[$running] activeThreadCount=$threads - proceeding anyway (NiFi may reject the connections below)" >&2
-      fi
-      return 1
-    fi
-    sleep 2
-    waited=$((waited + 2))
-  done
-}
-
 echo "==> stopping the flow so NiFi will accept the new processors and connections"
 nifi_cli pg-stop -pgid "$PG_ID" || true
 # Its warning says the run proceeds, so it must: under set -e its non-zero return ended the run
 # there, silently, whenever a stopping processor still held a thread after 30 s.
-wait_for_processors_stopped || true
+wait_for_processors_stopped "$PG_ID" || true
 if [[ "$LIVE_SOURCE" != "replication" ]]; then
   while read -r switch_state switch_id; do
     [[ -n "$switch_id" ]] && set_run_status "$switch_id" "processor $switch_id" "$switch_state"
@@ -475,17 +417,6 @@ create_processor() {
     return 1
   fi
   echo "$id"
-}
-
-# configure_processor <id> <label> <properties-json-members> <auto-terminated-json-members> [extra-config-json-members]
-configure_processor() {
-  local id="$1" label="$2" ver
-  ver="$(nifi_current_version "processors/$id")" || true
-  if [[ -z "$ver" ]]; then
-    echo "error: could not read the current revision of $label (processors/$id)" >&2
-    exit 1
-  fi
-  nifi_api_put_checked "processors/$id" "$(proc_config_body "$id" "$ver" "$3" "$4" "${5:-}")" > /dev/null
 }
 
 # ensure_connection <source-id> <destination-id> <label> <relationships-json-members> - creates

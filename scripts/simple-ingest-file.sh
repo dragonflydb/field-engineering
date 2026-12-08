@@ -249,18 +249,8 @@ create_body() {
     "$1" "$2" "$3" "$4" "$5"
 }
 
-proc_config_body() {
-  printf '{"revision":{"version":%s},"component":{"id":"%s","config":{"properties":{%s},"autoTerminatedRelationships":[%s]}}}' \
-    "$2" "$1" "$3" "$4"
-}
-
 svc_config_body() {
   printf '{"revision":{"version":%s},"component":{"id":"%s","properties":{%s}}}' "$2" "$1" "$3"
-}
-
-conn_create_body() {
-  printf '{"revision":{"version":0},"component":{"source":{"id":"%s","groupId":"%s","type":"PROCESSOR"},"destination":{"id":"%s","groupId":"%s","type":"PROCESSOR"},"selectedRelationships":[%s],"flowFileExpiration":"0 sec","backPressureObjectThreshold":10000,"backPressureDataSizeThreshold":"1 GB"}}' \
-    "$2" "$1" "$3" "$1" "$4"
 }
 
 pg_create_body() {
@@ -343,13 +333,6 @@ create_component() {
     return 1
   fi
   echo "$id"
-}
-
-configure_processor() {
-  local id="$1" label="$2" ver
-  ver="$(nifi_current_version "processors/$id")" || true
-  [[ -n "$ver" ]] || { echo "error: could not read the current revision of $label" >&2; exit 1; }
-  nifi_api_put_checked "processors/$id" "$(proc_config_body "$id" "$ver" "$3" "$4")" > /dev/null
 }
 
 configure_service() {

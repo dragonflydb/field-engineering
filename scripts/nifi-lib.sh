@@ -270,6 +270,100 @@ json_or_null() {
   if [[ -n "$1" ]]; then echo "\"$1\""; else echo "null"; fi
 }
 
+# proc_config_body <id> <revision-version> <properties-json-members> <auto-terminated-json-members>
+# [extra-config-json-members]
+# <properties-json-members> is the inside of the properties object ("k":"v",...) and
+# <auto-terminated-json-members> the inside of the array ("failure",...), so callers keep control
+# of which values are quoted strings and which are unquoted JSON null.
+# [extra-config-json-members] are further ProcessorConfigDTO fields (",\"retryCount\":10"), or nothing.
+proc_config_body() {
+  printf '{"revision":{"version":%s},"component":{"id":"%s","config":{"properties":{%s},"autoTerminatedRelationships":[%s]%s}}}' \
+    "$2" "$1" "$3" "$4" "${5:-}"
+}
+
+# configure_processor <id> <label> <properties-json-members> <auto-terminated-json-members>
+# [extra-config-json-members]
+configure_processor() {
+  local id="$1" label="$2" ver
+  ver="$(nifi_current_version "processors/$id")" || true
+  if [[ -z "$ver" ]]; then
+    echo "error: could not read the current revision of $label (processors/$id)" >&2
+    exit 1
+  fi
+  nifi_api_put_checked "processors/$id" "$(proc_config_body "$id" "$ver" "$3" "$4" "${5:-}")" > /dev/null
+}
+
+# conn_create_body <pg-id> <source-proc-id> <destination-id> <relationships-json-members>
+# [destination-type]
+# [destination-type] is one of NiFi's ConnectableDTO types (PROCESSOR, FUNNEL, INPUT_PORT, ...) and
+# has to name what the destination id actually is, or NiFi rejects the connection. Default PROCESSOR.
+conn_create_body() {
+  printf '{"revision":{"version":0},"component":{"source":{"id":"%s","groupId":"%s","type":"PROCESSOR"},"destination":{"id":"%s","groupId":"%s","type":"%s"},"selectedRelationships":[%s],"flowFileExpiration":"0 sec","backPressureObjectThreshold":10000,"backPressureDataSizeThreshold":"1 GB"}}' \
+    "$2" "$1" "$3" "$1" "${5:-PROCESSOR}" "$4"
+}
+
+# wait_for_processors_stopped <pg-id> [timeout-seconds] - returns 0 once no processor in the group
+# is running and its activeThreadCount is 0, or warns and returns 1 after the timeout (default 30).
+# pg-stop returns as soon as NiFi accepts the request, and runStatus flips to Stopped as soon as the
+# scheduler stops issuing triggers, but an onTrigger() already in flight keeps running. NiFi rejects
+# property PUTs, new connections and deletes until activeThreadCount reaches 0, so poll both.
+wait_for_processors_stopped() {
+  local pgid="$1" timeout="${2:-30}" waited=0 running threads rc
+  while true; do
+    # rc is checked explicitly rather than `|| true`'d away so a transient API failure reads as
+    # "couldn't tell this round, keep polling" instead of being indistinguishable from `running`
+    # legitimately coming back empty, which means "confirmed nothing running".
+    rc=0
+    running="$(nifi_api_get "process-groups/$pgid/processors" | py3 "
+import json, sys
+d = json.load(sys.stdin)
+print(','.join(p['component']['name'] for p in d['processors'] if p.get('status', {}).get('runStatus') == 'Running'))
+")" || rc=$?
+    threads="$(nifi_api_get "flow/process-groups/$pgid/status" | py3 "
+import json, sys
+d = json.load(sys.stdin)
+print(d['processGroupStatus']['aggregateSnapshot']['activeThreadCount'])
+")" || rc=$?
+    [[ $rc -eq 0 && -z "$running" && "$threads" == "0" ]] && return 0
+    if [[ "$waited" -ge "$timeout" ]]; then
+      if [[ $rc -ne 0 ]]; then
+        echo "warning: could not confirm processor status after ${timeout}s (NiFi API call failing) - proceeding anyway" >&2
+      else
+        echo "warning: still running after ${timeout}s: running=[$running] activeThreadCount=$threads - proceeding anyway (NiFi may reject the next change)" >&2
+      fi
+      return 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
+# wait_for_services_disabled <pg-id> [timeout-seconds] - returns 0 once every controller service in
+# the group is DISABLED, or warns and returns 1 after the timeout (default 30).
+wait_for_services_disabled() {
+  local pgid="$1" timeout="${2:-30}" waited=0 enabled rc
+  while true; do
+    # See wait_for_processors_stopped for why rc is checked explicitly.
+    rc=0
+    enabled="$(nifi_api_get "flow/process-groups/$pgid/controller-services" | py3 "
+import json, sys
+d = json.load(sys.stdin)
+print(','.join(s['component']['name'] for s in d['controllerServices'] if s['component'].get('state') != 'DISABLED'))
+")" || rc=$?
+    [[ $rc -eq 0 && -z "$enabled" ]] && return 0
+    if [[ "$waited" -ge "$timeout" ]]; then
+      if [[ $rc -ne 0 ]]; then
+        echo "warning: could not confirm controller-service status after ${timeout}s (NiFi API call failing) - proceeding anyway" >&2
+      else
+        echo "warning: still not disabled after ${timeout}s: $enabled - proceeding anyway (NiFi may reject the next change)" >&2
+      fi
+      return 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
 # nifi_probe_ping <redis-uri> - a real PING against <redis-uri> from inside the NiFi container's
 # own network namespace, echoing the reply stripped of \r so the caller can require exactly
 # "PONG". A bare TCP connect isn't proof: NiFi's own Site-to-Site socket can share a port number
