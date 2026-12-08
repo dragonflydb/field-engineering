@@ -19,7 +19,7 @@ Docker or Podman is the only thing the host needs. Download a release from the
 [Releases page](https://github.com/owentechnologist/r2dfly-nifi/releases), check it, and unzip it:
 
 ```bash
-V=r2dfly-A-013   # the release you want
+V=r2dfly-A-014   # the release you want
 curl -LO https://github.com/owentechnologist/r2dfly-nifi/releases/download/$V/$V.zip
 curl -LO https://github.com/owentechnologist/r2dfly-nifi/releases/download/$V/$V.zip.sha256
 shasum -a 256 -c $V.zip.sha256   # or: sha256sum -c $V.zip.sha256
