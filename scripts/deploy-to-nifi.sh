@@ -12,9 +12,6 @@ ARTIFACTS_DIR="$PROJECT_ROOT/artifacts"
 NAR_MODULE="nifi-redis-migration-nar"
 PROCESSORS_MODULE="nifi-redis-migration-processors"
 
-# NiFi version must match the NAR's target NiFi API version (see nifi.version in pom.xml).
-NIFI_VERSION="$(grep -m1 '<nifi.version>' "$ARTIFACTS_DIR/pom.xml" | sed -E 's/.*<nifi.version>(.*)<\/nifi.version>.*/\1/')"
-
 # Images are pinned to fully-qualified docker.io (Docker Hub) references - an unqualified
 # name like "apache/nifi" can make podman pause with an interactive "which registry did you
 # mean?" prompt if the host has more than one registry configured for short names. Qualifying

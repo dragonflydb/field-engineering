@@ -989,7 +989,7 @@ for s in d['controllerServices']:
     # reaching the deliberate "-z svc_id" error check right below, which already exists to
     # handle exactly this (a non-JSON/empty response).
     resp="$(nifi_api_post "process-groups/$PG_ID/controller-services" \
-      '{"revision":{"version":0},"component":{"type":"org.apache.nifi.ssl.StandardSSLContextService","bundle":{"group":"org.apache.nifi","artifact":"nifi-ssl-context-service-nar","version":"2.11.0"}}}')" || true
+      '{"revision":{"version":0},"component":{"type":"org.apache.nifi.ssl.StandardSSLContextService","bundle":{"group":"org.apache.nifi","artifact":"nifi-ssl-context-service-nar","version":"'"$NIFI_VERSION"'"}}}')" || true
     svc_id="$(echo "$resp" | py3 "import json,sys
 d = json.load(sys.stdin)
 print(d.get('component', {}).get('id', ''))" 2>/dev/null)"
@@ -1285,7 +1285,7 @@ if [[ -n "$TRANSFORM_SCRIPT" ]]; then
   runtime_exec "$CONTAINER_NAME" mkdir -p "$(dirname "$HOOK_FILE")"
   "$RUNTIME" cp "$TRANSFORM_SCRIPT" "$CONTAINER_NAME:$HOOK_FILE"
   if [[ -z "$PROC_HOOK" ]]; then
-    PROC_HOOK="$(nifi_api_post "process-groups/$PG_ID/processors" '{"revision":{"version":0},"component":{"type":"org.apache.nifi.processors.groovyx.ExecuteGroovyScript","bundle":{"group":"org.apache.nifi","artifact":"nifi-groovyx-nar","version":"2.11.0"},"name":"Transform Hook","position":{"x":1600,"y":400}}}' \
+    PROC_HOOK="$(nifi_api_post "process-groups/$PG_ID/processors" '{"revision":{"version":0},"component":{"type":"org.apache.nifi.processors.groovyx.ExecuteGroovyScript","bundle":{"group":"org.apache.nifi","artifact":"nifi-groovyx-nar","version":"'"$NIFI_VERSION"'"},"name":"Transform Hook","position":{"x":1600,"y":400}}}' \
       | py3 "import json,sys; print(json.load(sys.stdin)['id'])")" || true
     [[ -n "$PROC_HOOK" ]] || { echo "error: could not create the Transform Hook processor" >&2; exit 1; }
   fi

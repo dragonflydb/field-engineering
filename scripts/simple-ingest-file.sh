@@ -234,14 +234,8 @@ RUN_LOG="$LOG_DIR/simple-ingest-file-$(date +%s).log"
 exec > >(tee -a "$RUN_LOG") 2>&1
 echo "==> logging this run to $RUN_LOG"
 
-# Standard-component bundles are read from pom.xml (same lookup deploy-to-nifi.sh already does)
-# rather than hardcoded, so a NiFi upgrade doesn't leave this script creating processors against a
-# stale version string. The custom NAR's own bundle coordinate is fixed, same literal used
-# throughout this project.
-NIFI_VERSION="$(grep -m1 '<nifi.version>' "$PROJECT_ROOT/artifacts/pom.xml" | sed -E 's/.*<nifi.version>(.*)<\/nifi.version>.*/\1/')"
-if [[ -z "$NIFI_VERSION" ]]; then
-  echo "error: could not read <nifi.version> from artifacts/pom.xml" >&2; exit 1
-fi
+# Standard-component bundles use NIFI_VERSION from version.sh. The custom NAR's own bundle
+# coordinate is fixed, same literal used throughout this project.
 CUSTOM_BUNDLE='{"group":"io.dragonfly.nifi.redis","artifact":"nifi-redis-migration-nar","version":"1.0.0-SNAPSHOT"}'
 STANDARD_BUNDLE='{"group":"org.apache.nifi","artifact":"nifi-standard-nar","version":"'"$NIFI_VERSION"'"}'
 RECORD_SERDE_BUNDLE='{"group":"org.apache.nifi","artifact":"nifi-record-serialization-services-nar","version":"'"$NIFI_VERSION"'"}'

@@ -5,12 +5,13 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_ROOT/scripts/version.sh"
 source "$PROJECT_ROOT/scripts/redis-lib.sh"
 
-NIFI_VERSION="2.11.0"
 NIFI_IMAGE="${NIFI_IMAGE:-docker.io/apache/nifi:$NIFI_VERSION}"
 STATELESS_ZIP="nifi-stateless-assembly-$NIFI_VERSION-bin.zip"
 STATELESS_URL="https://repo1.maven.org/maven2/org/apache/nifi/nifi-stateless-assembly/$NIFI_VERSION/$STATELESS_ZIP"
+# The checksum of the 2.11.0 assembly: a NiFi upgrade must update it, or the download check fails.
 STATELESS_SHA256="b1fca93798d5e05218f41c0ebd16ada4aa0d776ef4846a9df8a435a077285a36"
 CACHE_DIR="${R2DFLY_CACHE_DIR:-$HOME/.cache/r2dfly}"
 STANDARD_NARS=(nifi-standard-services-api-nar nifi-standard-shared-nar nifi-distributed-cache-services-nar nifi-ssl-context-service-nar)
