@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 # Reusable file->Dragonfly ingestion: builds a NiFi flow via the REST API that reads a delimited
 # file - from the local/container filesystem or an S3-compatible bucket - and writes each record
-# as a Hash (or JSON document) into Dragonfly, keyed off one primary-key field. Generalizes
-# ingest-file-demo.sh (which ingests one hardcoded generated dataset) into a config-driven tool
-# for ingesting a real file: everything dataset-specific (source location/type, primary key,
-# target type, key prefix) comes from a TOML config instead of being hardcoded. Self-contained
-# and idempotent the same way ingest-file-demo.sh is: re-running finds and reuses whatever
-# components it already created, and RedisBatchWriter's default OVERWRITE conflict strategy means
-# a re-run just rewrites the same keys rather than piling up more.
+# as a Hash (or JSON document) into Dragonfly, keyed off one primary-key field. Everything
+# dataset-specific (source location/type, primary key, target type, key prefix) comes from a TOML
+# config. Idempotent: re-running finds and reuses whatever components it already created, and
+# RedisBatchWriter's default OVERWRITE conflict strategy means a re-run just rewrites the same
+# keys rather than piling up more.
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -340,19 +338,6 @@ if [[ -z "$PG_ID" ]]; then
 else
   echo "  found process group: $PG_ID"
 fi
-
-# nifi_api_put_checked <path> <body> - a non-JSON response (e.g. "Cannot modify configuration of
-# ... because it is currently not disabled") is a hard failure, not something to discard - see
-# nifi-quirks-skill.md #2.
-nifi_api_put_checked() {
-  local path="$1" body="$2" resp
-  resp="$(nifi_api_put "$path" "$body")" || true
-  if ! echo "$resp" | py3 "import json,sys; json.load(sys.stdin)" >/dev/null 2>&1; then
-    echo "error: PUT $path was rejected: $resp" >&2
-    exit 1
-  fi
-  echo "$resp"
-}
 
 # create_component <endpoint-segment: processors|controller-services> <type> <bundle-json> <name> <x> <y>
 create_component() {

@@ -62,13 +62,22 @@ redis_lib_extract_port() {
 # where the fallback succeeds straight away.
 redis_cli() {
   local container="$1" connstr="$2"; shift 2
-  local out rc=0
-  # The `|| rc=$?` is load-bearing under the callers' `set -e`: a bare `out=$(...)`
-  # assignment propagates a failing command's exit status as its own, which would abort the
-  # whole script right here instead of ever reaching the fallback below.
+  local port out rc=0
   # The server's own port inside its container: a cluster node or any server not on 6379 is
   # otherwise asked on the wrong port and always falls through to the toolbox.
-  out="$($RUNTIME exec -i "$container" redis-cli -p "$(redis_lib_extract_port "$connstr")" "$@" 2>&1)" || rc=$?
+  port="$(redis_lib_extract_port "$connstr")"
+  # With no args, redis-cli reads commands from stdin and exits 0 even when it cannot connect
+  # (e.g. a container published as -p 16379:6379, where 16379 is not its own port), so a failed
+  # exec would swallow stdin and never reach the fallback. Require a PONG from the exec path first.
+  if [[ $# -eq 0 && "$($RUNTIME exec "$container" redis-cli -p "$port" PING 2>&1 </dev/null | tr -d '\r')" != "PONG" ]]; then
+    out="no PONG from redis-cli -p $port inside the container"
+    rc=1
+  else
+    # The `|| rc=$?` is load-bearing under the callers' `set -e`: a bare `out=$(...)`
+    # assignment propagates a failing command's exit status as its own, which would abort the
+    # whole script right here instead of ever reaching the fallback below.
+    out="$($RUNTIME exec -i "$container" redis-cli -p "$port" "$@" 2>&1)" || rc=$?
+  fi
   if [[ $rc -eq 0 ]]; then
     printf '%s\n' "$out"
     return 0
@@ -92,6 +101,39 @@ redis_cli() {
   echo "warning: '$RUNTIME exec' into '$container' failed (exit $rc): $out - falling back to redis-cli via the toolbox container against $fallback_connstr" >&2
   echo "warning: toolbox fallback also failed (exit $fallback_rc) - see redis-cli's error above" >&2
   return "$fallback_rc"
+}
+
+# check_connection <label> <container> <connstr> - PINGs, retrying twice with backoff, and exits
+# the script with redis-cli's own error if no attempt gets PONG. Retried because this exact check
+# has failed against a healthy remote host and then succeeded moments later, unchanged.
+check_connection() {
+  local label="$1" container="$2" connstr="$3" reply attempt delay errfile
+  errfile="$(mktemp)"
+  for attempt in 1 2 3; do
+    # `|| true` is load-bearing under set -e/pipefail: without it a connection failure aborts the
+    # script right here, silently, before the deliberate "could not connect" error below runs.
+    reply="$(redis_cli "$container" "$connstr" PING 2>"$errfile" | tr -d '\r')" || true
+    if [[ "$reply" == "PONG" ]]; then
+      rm -f "$errfile"
+      echo "  $label: OK"
+      return 0
+    fi
+    if [[ $attempt -lt 3 ]]; then
+      delay=$((2 ** attempt))
+      echo "  $label: attempt $attempt/3 failed, retrying in ${delay}s..." >&2
+      sleep "$delay"
+    fi
+  done
+  # An application-level rejection (bad AUTH, wrong user) is a successful exec that prints its
+  # error to stdout, so $errfile stays empty and the final reply is the only diagnostic we have.
+  if [[ ! -s "$errfile" && -n "$reply" ]]; then
+    printf '%s\n' "$reply" >"$errfile"
+  fi
+  echo "error: could not connect to $label ($connstr)" >&2
+  echo "  last error:" >&2
+  sed 's/^/    /' "$errfile" >&2
+  rm -f "$errfile"
+  exit 1
 }
 
 # The six functions below are defined after redis_cli rather than next to the extract_host/

@@ -213,7 +213,9 @@ else
   echo "    round of desk yoga: reach for the sky, roll your shoulders, a gentle seated twist"
   echo "    each side - NiFi should be ready before you are."
   for i in $(seq 1 60); do
-    if $RUNTIME logs "$CONTAINER_NAME" 2>&1 | grep -q "Generated Username"; then
+    # Not `logs | grep -q`: grep -q exits on the first match, logs dies of SIGPIPE, and pipefail
+    # turns the match into a miss - so this always burned the full 5 minutes.
+    if grep -q "Generated Username" <($RUNTIME logs "$CONTAINER_NAME" 2>&1); then
       break
     fi
     sleep 5

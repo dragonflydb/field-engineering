@@ -687,41 +687,6 @@ redis_dbsize() {
 echo "=================================================="
 echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] STAGE 1/9: Validating source and target connectivity, detecting server type, checking keyspace notifications"
 echo "=================================================="
-# Retried rather than one-shot because a single PING is too thin a thread to hang the whole
-# migration on: this exact check has failed against a healthy remote host and then succeeded
-# moments later, unchanged. redis_cli's stderr is captured (it used to go to /dev/null) so a
-# genuine misconfiguration reports redis-cli's own reason instead of just "could not connect".
-check_connection() {
-  local label="$1" container="$2" connstr="$3" reply attempt delay errfile
-  errfile="$(mktemp)"
-  for attempt in 1 2 3; do
-    # The `|| true` is load-bearing under this script's `set -e`/`pipefail`: without it, a
-    # connection failure makes this assignment itself fail (redis_cli's non-zero exit propagates
-    # through the pipeline), which would abort the script right here - silently, before the
-    # deliberate "could not connect" error below ever runs.
-    reply="$(redis_cli "$container" "$connstr" PING 2>"$errfile" | tr -d '\r')" || true
-    if [[ "$reply" == "PONG" ]]; then
-      rm -f "$errfile"
-      echo "  $label: OK"
-      return 0
-    fi
-    if [[ $attempt -lt 3 ]]; then
-      delay=$((2 ** attempt))
-      echo "  $label: attempt $attempt/3 failed, retrying in ${delay}s..." >&2
-      sleep "$delay"
-    fi
-  done
-  # An application-level rejection (bad AUTH, wrong user) is a successful exec that prints its
-  # error to stdout, so $errfile stays empty and the final reply is the only diagnostic we have.
-  if [[ ! -s "$errfile" && -n "$reply" ]]; then
-    printf '%s\n' "$reply" >"$errfile"
-  fi
-  echo "error: could not connect to $label ($connstr)" >&2
-  echo "  last error:" >&2
-  sed 's/^/    /' "$errfile" >&2
-  rm -f "$errfile"
-  exit 1
-}
 check_connection "source" "$SOURCE_CONTAINER" "$SOURCE_CONNECTION_STRING"
 check_connection "target" "$TARGET_CONTAINER" "$TARGET_CONNECTION_STRING"
 
@@ -934,76 +899,6 @@ for ip in $(hostname -I 2>/dev/null || true); do
 done
 MAC_IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
 [[ -n "$MAC_IP" ]] && FALLBACK_HOSTS+=("$MAC_IP")
-# nifi_probe_ping <redis-uri> - attempts a real Redis/Dragonfly PING against <redis-uri>, run
-# from inside the NiFi container's OWN network namespace, and echoes the reply stripped of \r
-# (mirroring check_connection's own `redis_cli ... PING | tr -d '\r'` pattern above) so the
-# caller can require it be exactly "PONG". A bare TCP connect isn't enough to prove the thing
-# listening on the other end is actually Redis/Dragonfly - confirmed directly: NiFi's own
-# internal Site-to-Site socket (nifi.remote.input.socket.port) can coincidentally share a port
-# number with an unrelated real Redis elsewhere, and happily accepts the TCP connection itself.
-#
-# This runs via `--network container:$NIFI_CONTAINER_NAME` (joining NiFi's netns byte-for-byte,
-# so "localhost" here means exactly what "localhost" means to NiFi's own JVM) plus the toolbox
-# image's redis-cli, rather than calling redis_cli() from redis-lib.sh directly: that helper
-# execs redis-cli inside whatever container name it's given, which only works when that
-# container already has redis-cli - true for a real Redis/Dragonfly container, but not for
-# apache/nifi's own image (confirmed directly against docker.io/apache/nifi:2.11.0: it has
-# bash and curl, no redis-cli). Its own fallback would then run redis-cli via the toolbox
-# container on --network host instead - testing reachability from this script's own host, not
-# from NiFi's netns - which is a different, wrong question here: this project's NiFi container
-# runs bridge-networked (see deploy-to-nifi.sh's `-p` port publish, no --network host), so the
-# two vantage points can disagree, and host-vantage is exactly the blind spot this check exists
-# to close.
-nifi_probe_ping() {
-  local uri="$1"
-  toolbox_lib_ensure_image
-  $RUNTIME run --rm --network "container:$NIFI_CONTAINER_NAME" "$TOOLBOX_IMAGE" \
-    redis-cli -u "$uri" PING 2>/dev/null | tr -d '\r'
-}
-adapt_one_connstr_for_nifi() {
-  local label="$1" connstr="$2" host port candidate fixed reply
-  host="$(redis_lib_extract_host "$connstr")"
-  if [[ "$host" != "localhost" && "$host" != "127.0.0.1" ]]; then
-    echo "$connstr"
-    return 0
-  fi
-  port="$(redis_lib_extract_port "$connstr")"
-  # `|| true`: see check_connection above - a probe failure (refused, TLS garbage, timeout)
-  # must degrade to "try the next candidate" rather than aborting under set -e/pipefail.
-  reply="$(nifi_probe_ping "$connstr")" || true
-  if [[ "$reply" == "PONG" ]]; then
-    echo "  $label ($host:$port): answered PING from the NiFi container - leaving as-is" >&2
-    echo "$connstr"
-    return 0
-  fi
-  echo "  $label ($host:$port): did NOT answer PING from the NiFi container - trying ${FALLBACK_HOSTS[*]}" >&2
-  for candidate in "${FALLBACK_HOSTS[@]}"; do
-    fixed="${connstr/$host/$candidate}"
-    reply="$(nifi_probe_ping "$fixed")" || true
-    if [[ "$reply" == "PONG" ]]; then
-      echo "  $label: $candidate:$port answered PING - using it instead" >&2
-      echo "$fixed"
-      return 0
-    fi
-  done
-  echo "  warning: none of {${FALLBACK_HOSTS[*]}}:$port answered PING from the NiFi container - leaving $label URL unchanged; the migration will likely fail to connect" >&2
-  echo "$connstr"
-}
-# adapt_connection_string_for_nifi <label> <connstr> - applies adapt_one_connstr_for_nifi to
-# each comma-separated node, so a --*-connection-mode cluster seed list (one full URI per
-# node) gets each node rewritten independently - e.g. a local multi-container cluster test
-# using several distinct localhost:port entries. A one-element split for a plain
-# STANDALONE/SENTINEL connstr, unchanged from before.
-adapt_connection_string_for_nifi() {
-  local label="$1" connstr="$2" part
-  local -a parts out=()
-  IFS=',' read -ra parts <<< "$connstr"
-  for part in "${parts[@]}"; do
-    out+=("$(adapt_one_connstr_for_nifi "$label" "$part")")
-  done
-  local IFS=','
-  echo "${out[*]}"
-}
 SOURCE_CONNECTION_STRING="$(adapt_connection_string_for_nifi source "$SOURCE_CONNECTION_STRING")"
 TARGET_CONNECTION_STRING="$(adapt_connection_string_for_nifi target "$TARGET_CONNECTION_STRING")"
 
@@ -1200,35 +1095,6 @@ if [[ -z "$PROC_RECONCILER" ]]; then
 fi
 # With --live-source replication the reconciler starts only once the reader's streams are connected, below.
 [[ "$LIVE_SOURCE" != "replication" ]] && LIVE_PROCS_DOWNSTREAM_FIRST+=("$PROC_RECONCILER:MigrationReconciler")
-
-# json_or_null <value> - "null" (unquoted, NiFi's way of explicitly clearing an optional property
-# back to its own default) or the value quoted as a JSON string. NiFi's processor-property PUT is
-# a partial merge, not a full replace: a key simply absent from the body leaves whatever value a
-# PREVIOUS run left there untouched. All three Live Phase properties below are optional, so each
-# one goes into every PUT body one way or the other - otherwise an unset --keyspace-pattern would
-# silently inherit a narrow pattern some earlier run set, and the Live Phase would quietly see
-# only part of the keyspace with nothing logged as wrong.
-json_or_null() {
-  if [[ -n "$1" ]]; then echo "\"$1\""; else echo "null"; fi
-}
-
-# nifi_api_put_checked <path> <body> - like nifi_api_put, but treats a non-JSON response (NiFi
-# returns a plain-text body, not JSON, for some rejections - e.g. "Cannot modify configuration
-# of ... because it is currently not disabled") as a hard failure instead of silently discarding
-# it.
-nifi_api_put_checked() {
-  local path="$1" body="$2" resp
-  # `|| true`: a bare connectivity failure here (as opposed to a non-JSON rejection body, which
-  # this function exists to catch) would otherwise abort the script via set -e before ever
-  # reaching this function's own check below - an empty $resp fails that same json.load check
-  # anyway, so it cascades into the same "PUT ... was rejected" error correctly.
-  resp="$(nifi_api_put "$path" "$body")" || true
-  if ! echo "$resp" | py3 "import json,sys; json.load(sys.stdin)" >/dev/null 2>&1; then
-    echo "error: PUT $path was rejected: $resp" >&2
-    exit 1
-  fi
-  echo "$resp"
-}
 
 if [[ "$LIVE_SOURCE" == "keyspace" ]]; then
 echo "  keyspace-pattern=${KEYSPACE_PATTERN:-<processor default>}  event-types=${EVENT_TYPES:-<all>}  max-queue-depth=${MAX_QUEUE_DEPTH:-<processor default>}"

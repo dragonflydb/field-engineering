@@ -825,24 +825,6 @@ echo "==> disabling controller services to apply configuration changes"
 nifi_cli pg-disable-services -pgid "$PG_ID" || true
 wait_for_services_disabled "$PG_ID"
 
-# nifi_api_put_checked <path> <body> - like nifi_api_put, but treats a non-JSON response (NiFi
-# returns a plain-text body, not JSON, for some rejections - e.g. "Cannot modify configuration
-# of ... because it is currently not disabled") as a hard failure instead of silently discarding
-# it. Every controller-service property update in this script goes through this now.
-nifi_api_put_checked() {
-  local path="$1" body="$2" resp
-  # `|| true`: a bare connectivity failure here (as opposed to a non-JSON rejection body, which
-  # this function exists to catch) would otherwise abort the script via set -e before ever
-  # reaching this function's own check below - an empty $resp fails that same json.load check
-  # anyway, so it cascades into the same "PUT ... was rejected" error correctly.
-  resp="$(nifi_api_put "$path" "$body")" || true
-  if ! echo "$resp" | py3 "import json,sys; json.load(sys.stdin)" >/dev/null 2>&1; then
-    echo "error: PUT $path was rejected: $resp" >&2
-    exit 1
-  fi
-  echo "$resp"
-}
-
 echo "==> setting RedisScanReader's key type filter, prefix filters, migration id, and parallelism"
 echo "  key-type-filter=$KEY_TYPES  migration-id=$MIGRATION_ID  parallelism=$PARALLELISM"
 echo "  prefix-deny-list=${PREFIX_DENY_LIST:-<none>}  prefix-only-list=${PREFIX_ONLY_LIST:-<none>}"
@@ -926,15 +908,6 @@ if [[ -n "$PROC_REPL_DESER" ]]; then
   PROC_BODY="{\"revision\":{\"version\":$PROC_VER},\"component\":{\"id\":\"$PROC_REPL_DESER\",\"config\":{\"properties\":{$DESER_PROPS}}}}"
   nifi_api_put_checked "processors/$PROC_REPL_DESER" "$PROC_BODY" > /dev/null
 fi
-
-# json_or_null <value> - "null" (unquoted, NiFi's way of explicitly clearing an optional
-# property - see the prefix-deny-list/prefix-only-list comment above, same partial-merge PUT
-# gotcha applies here) or the value quoted as a JSON string. Every per-type/per-category batch
-# size below is optional and must always be included in its PUT body, one way or the other, for
-# the same reason prefix-deny-list/prefix-only-list are.
-json_or_null() {
-  if [[ -n "$1" ]]; then echo "\"$1\""; else echo "null"; fi
-}
 
 echo "==> setting RedisBatchWriter's batch size (default + per-type overrides), timeout, and writer concurrency"
 echo "  batch-size=$BATCH_SIZE  batch-timeout-ms=$BATCH_TIMEOUT_MS  writer-concurrency=$WRITER_CONCURRENCY"

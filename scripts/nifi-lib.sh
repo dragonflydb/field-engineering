@@ -231,6 +231,22 @@ nifi_api_put() {
     -H "Content-Type: application/json" -d "$2" "$NIFI_INTERNAL_URL/nifi-api/$1"
 }
 
+# nifi_api_put_checked <path> <body> - like nifi_api_put, but treats a non-JSON response (NiFi
+# returns a plain-text body, not JSON, for some rejections - e.g. "Cannot modify configuration of
+# ... because it is currently not disabled") as a hard failure instead of silently discarding it.
+nifi_api_put_checked() {
+  local path="$1" body="$2" resp
+  # `|| true`: a bare connectivity failure here (as opposed to the non-JSON rejection body this
+  # function exists to catch) would otherwise abort the script before reaching the check below -
+  # an empty $resp fails that same json.load anyway, so it cascades into the right error.
+  resp="$(nifi_api_put "$path" "$body")" || true
+  if ! echo "$resp" | py3 "import json,sys; json.load(sys.stdin)" >/dev/null 2>&1; then
+    echo "error: PUT $path was rejected: $resp" >&2
+    exit 1
+  fi
+  echo "$resp"
+}
+
 nifi_api_post() {
   runtime_exec "$CONTAINER_NAME" curl -sk -X POST -H "Authorization: Bearer $NIFI_TOKEN" \
     -H "Content-Type: application/json" -d "$2" "$NIFI_INTERNAL_URL/nifi-api/$1"
@@ -244,6 +260,77 @@ nifi_api_delete() {
 # nifi_current_version <rest-path, e.g. "controller-services/<id>">
 nifi_current_version() {
   nifi_api_get "$1" | py3 "import json,sys; print(json.load(sys.stdin)['revision']['version'])"
+}
+
+# json_or_null <value> - "null" (unquoted, NiFi's way of explicitly clearing an optional property
+# back to its own default) or the value quoted as a JSON string. NiFi's processor-property PUT is
+# a partial merge, not a full replace: a key absent from the body keeps whatever value a PREVIOUS
+# run left there, so every optional property goes into every PUT body one way or the other.
+json_or_null() {
+  if [[ -n "$1" ]]; then echo "\"$1\""; else echo "null"; fi
+}
+
+# nifi_probe_ping <redis-uri> - a real PING against <redis-uri> from inside the NiFi container's
+# own network namespace, echoing the reply stripped of \r so the caller can require exactly
+# "PONG". A bare TCP connect isn't proof: NiFi's own Site-to-Site socket can share a port number
+# with an unrelated Redis elsewhere and accepts the connection itself.
+#
+# Runs the toolbox image's redis-cli with `--network container:$NIFI_CONTAINER_NAME`, so
+# "localhost" means exactly what it means to NiFi's JVM. redis_cli() from redis-lib.sh can't
+# answer this: the apache/nifi image has no redis-cli, and redis_cli's fallback runs on
+# --network host, which tests reachability from this host - the bridge-networked NiFi container
+# can disagree, and that disagreement is the blind spot this check exists to close.
+nifi_probe_ping() {
+  local uri="$1"
+  toolbox_lib_ensure_image
+  $RUNTIME run --rm --network "container:$NIFI_CONTAINER_NAME" "$TOOLBOX_IMAGE" \
+    redis-cli -u "$uri" PING 2>/dev/null | tr -d '\r'
+}
+
+# adapt_one_connstr_for_nifi <label> <connstr> - a localhost/127.0.0.1 connstr that NiFi can't
+# reach from its own container is rewritten to the first of the caller's FALLBACK_HOSTS that
+# answers PING from there. Any other host is returned unchanged.
+adapt_one_connstr_for_nifi() {
+  local label="$1" connstr="$2" host port candidate fixed reply
+  host="$(redis_lib_extract_host "$connstr")"
+  if [[ "$host" != "localhost" && "$host" != "127.0.0.1" ]]; then
+    echo "$connstr"
+    return 0
+  fi
+  port="$(redis_lib_extract_port "$connstr")"
+  # `|| true`: a probe failure (refused, TLS garbage, timeout) must degrade to "try the next
+  # candidate" rather than aborting under set -e/pipefail.
+  reply="$(nifi_probe_ping "$connstr")" || true
+  if [[ "$reply" == "PONG" ]]; then
+    echo "  $label ($host:$port): answered PING from the NiFi container - leaving as-is" >&2
+    echo "$connstr"
+    return 0
+  fi
+  echo "  $label ($host:$port): did NOT answer PING from the NiFi container - trying ${FALLBACK_HOSTS[*]}" >&2
+  for candidate in "${FALLBACK_HOSTS[@]}"; do
+    fixed="${connstr/$host/$candidate}"
+    reply="$(nifi_probe_ping "$fixed")" || true
+    if [[ "$reply" == "PONG" ]]; then
+      echo "  $label: $candidate:$port answered PING - using it instead" >&2
+      echo "$fixed"
+      return 0
+    fi
+  done
+  echo "  warning: none of {${FALLBACK_HOSTS[*]}}:$port answered PING from the NiFi container - leaving $label URL unchanged; the migration will likely fail to connect" >&2
+  echo "$connstr"
+}
+
+# adapt_connection_string_for_nifi <label> <connstr> - applies adapt_one_connstr_for_nifi to
+# each comma-separated node, so a cluster seed list gets each node rewritten independently.
+adapt_connection_string_for_nifi() {
+  local label="$1" connstr="$2" part
+  local -a parts out=()
+  IFS=',' read -ra parts <<< "$connstr"
+  for part in "${parts[@]}"; do
+    out+=("$(adapt_one_connstr_for_nifi "$label" "$part")")
+  done
+  local IFS=','
+  echo "${out[*]}"
 }
 
 # derive_heap_mb <docker/podman --memory value, e.g. "4g", "2048m", "512000000"> -> prints an

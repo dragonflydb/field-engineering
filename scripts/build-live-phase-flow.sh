@@ -463,22 +463,6 @@ if [[ "$LIVE_SOURCE" != "replication" ]]; then
   done <<< "$SWITCH_IDS"
 fi
 
-# nifi_api_put_checked <path> <body> - like nifi_api_put, but treats a non-JSON response (NiFi
-# returns a plain-text body, not JSON, for some rejections - e.g. "Cannot modify configuration of
-# ... because it is currently not disabled") as a hard failure instead of silently discarding it.
-nifi_api_put_checked() {
-  local path="$1" body="$2" resp
-  # `|| true`: a bare connectivity failure here (as opposed to the non-JSON rejection body this
-  # function exists to catch) would otherwise abort the script before reaching the check below -
-  # an empty $resp fails that same json.load anyway, so it cascades into the right error.
-  resp="$(nifi_api_put "$path" "$body")" || true
-  if ! echo "$resp" | py3 "import json,sys; json.load(sys.stdin)" >/dev/null 2>&1; then
-    echo "error: PUT $path was rejected: $resp" >&2
-    exit 1
-  fi
-  echo "$resp"
-}
-
 # create_processor <type> <name> <x> <y> - prints the new processor's id. Callers append
 # `|| exit 1`: this runs inside a command substitution, so its own failure has to surface as the
 # assignment's exit status rather than as an exit that would only kill the subshell.
