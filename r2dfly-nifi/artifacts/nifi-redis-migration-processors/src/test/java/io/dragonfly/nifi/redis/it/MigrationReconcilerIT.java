@@ -48,7 +48,7 @@ class MigrationReconcilerIT {
     static GenericContainer<?> redis = new GenericContainer<>(DockerImageName.parse("redis:7.4")).withExposedPorts(6379);
 
     @Container
-    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest"))
+    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0"))
             .withExposedPorts(6379);
 
     private static final ObjectMapper MAPPER = new ObjectMapper();

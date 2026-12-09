@@ -44,7 +44,7 @@ class ScanPhaseIT {
     static GenericContainer<?> redis = new GenericContainer<>(DockerImageName.parse("redis:7")).withExposedPorts(6379);
 
     @Container
-    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest")).withExposedPorts(6379);
+    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0")).withExposedPorts(6379);
 
     private RedisClient redisSeedClient;
     private StatefulRedisConnection<String, String> redisSeedConnection;

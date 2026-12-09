@@ -56,7 +56,7 @@ class LivePhaseIT {
             .withCommand("redis-server", "--notify-keyspace-events", "KEA", "--rename-command", "CONFIG", "");
 
     @Container
-    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest"))
+    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0"))
             .withExposedPorts(6379);
 
     private enum RawCommand implements ProtocolKeyword {
