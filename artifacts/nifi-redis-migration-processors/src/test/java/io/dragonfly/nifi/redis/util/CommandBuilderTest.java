@@ -68,6 +68,23 @@ class CommandBuilderTest {
     }
 
     @Test
+    void sendsNoRebuildCommandUntilTheLeadingDelHasAnswered() throws Exception {
+        FakeCommands fake = new FakeCommands();
+        fake.heldDel = new CompletableFuture<>();
+        Map<String, Object> value = new LinkedHashMap<>();
+        value.put("field1", "value1");
+        KeyRecord record = new KeyRecord("myhash", "hash", 0, null, value);
+
+        CompletableFuture<CommandBuilder.WriteOutcome> write = CommandBuilder.write(fake.asyncCommands(), fake.rawConnection(), record,
+                record.keyBytes(), CommandBuilder.TtlStrategy.PRESERVE, 0, CommandBuilder.ConflictStrategy.OVERWRITE);
+
+        assertEquals(0, fake.hsetCalls.size(), "Dragonfly can run a pipelined DEL after the HSET behind it, deleting the rebuilt key");
+        fake.heldDel.complete(1L);
+        assertEquals(CommandBuilder.WriteOutcome.SUCCESS, write.get());
+        assertEquals(List.of(Map.of("field1", "value1")), fake.hsetCalls.stream().map(CommandBuilderTest::decode).toList());
+    }
+
+    @Test
     void writesInfiniteScoresTheWayJacksonCarriesThem() throws Exception {
         KeyRecord record = RedisTypeSerializer.readJson(RedisTypeSerializer.toJsonBytes(new KeyRecord("z", "zset", 0, null,
                 List.of(Map.of("member", "top", "score", Double.POSITIVE_INFINITY), Map.of("member", "bottom", "score", Double.NEGATIVE_INFINITY)))));
@@ -120,6 +137,7 @@ class CommandBuilderTest {
         final List<Map<byte[], byte[]>> hsetCalls = new ArrayList<>();
         private Object dispatchedCommand;
         String restoreError;
+        CompletableFuture<Long> heldDel;
 
         @SuppressWarnings("unchecked")
         RedisClusterAsyncCommands<byte[], byte[]> asyncCommands() {
@@ -130,7 +148,7 @@ class CommandBuilderTest {
                         switch (method.getName()) {
                             case "del":
                                 delCalled = true;
-                                return completed(1L);
+                                return heldDel != null ? new PipelinedRedisFuture<>(heldDel) : completed(1L);
                             case "hset":
                                 hsetCalls.add((Map<byte[], byte[]>) args[1]);
                                 return completed(true);
