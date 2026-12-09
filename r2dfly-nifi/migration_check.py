@@ -343,11 +343,13 @@ TYPE_RULES = {
                     ["modules", "tools", "appb_better"], (2, 3)),
     "mbbloom--":   ("check", "Bloom filter keys found", "Bloom options EXPANSION and NONSCALING are unsupported. Test the load.", ["modules"], (2, 3)),
     "mbbloomcf":   ("check", "Cuckoo filter keys found", "Test the load. Rebuild the filter if it fails.", ["modules"], (2, 3)),
-    "cms-type":    ("check", "Count-Min Sketch keys found", "Test the load.", ["modules"], (2, 3)),
+    "cmsk-type":   ("check", "Count-Min Sketch keys found", "Test the load.", ["modules"], (2, 3)),
     "tsdb-type":   ("stop",  "Time series keys found", "Time series data cannot move to Dragonfly 2.x.", ["ts", "stops"], ALL),
     "tdis-type":   ("stop",  "T-Digest keys found", "T-Digest data cannot move to Dragonfly 2.x.", ["ts", "stops"], ALL),
     "graphdata":   ("stop",  "Graph keys found", "Graph data cannot move to Dragonfly 2.x.", ["graph", "stops"], ALL),
     "vectorset":   ("action","Vector set keys found", "Move vectors into hashes with an FT VECTOR index.", ["vector"], ALL),
+    "array":       ("stop",  "Array keys found", "Dragonfly 2.x has no array type (ARSET and the other AR* commands), so this data cannot move to it (not covered in the guide).",
+                    ["audit"], ALL),
 }
 NATIVE_TYPES = {"string", "list", "set", "zset", "hash", "stream", "none"}
 
@@ -935,7 +937,7 @@ def suggest_tool(src, tgt, f, shake_cfg=None):
                       "restart. RedisShake starts over")
 
     # -- Speed and operation
-    bloomish = any(types.get(t) for t in ("mbbloom--", "mbbloomcf", "cms-type")) and not df_source
+    bloomish = any(types.get(t) for t in ("mbbloom--", "mbbloomcf", "cmsk-type")) and not df_source
     if not durable and not for_r2 and not bloomish:
         for_shake.append("cache-like source with no keys that need special handling: RedisShake sync_reader copied small keys about 1.7 to "
                          "2.1 times faster in the project's benchmark, and it is one binary")
@@ -944,7 +946,7 @@ def suggest_tool(src, tgt, f, shake_cfg=None):
                       "64,000 strings per second in the project's benchmark)")
 
     # -- Limits that need action
-    prob = [t for t in ("mbbloom--", "mbbloomcf", "cms-type") if types.get(t)]
+    prob = [t for t in ("mbbloom--", "mbbloomcf", "cmsk-type") if types.get(t)]
     if prob and not df_source:
         for_r2.append("Bloom-family keys present: in the project's test RedisShake stopped at the first rejected "
                       "Bloom RESTORE; r2dfly dead-letters each one and copies every other key")
