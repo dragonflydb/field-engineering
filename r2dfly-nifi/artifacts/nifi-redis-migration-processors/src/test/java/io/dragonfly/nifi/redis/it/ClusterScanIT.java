@@ -101,9 +101,37 @@ class ClusterScanIT {
     /** Replicas apply writes asynchronously; the replica tests need every key there first. */
     private static void awaitReplicas() throws InterruptedException {
         long deadline = System.currentTimeMillis() + 60_000;
-        while (replicaPorts().stream().mapToLong(ClusterScanIT::dbsize).sum() < KEYS || dbsize(REPLICA_PORT) < KEYS) {
+        while (replicaPorts().stream().mapToLong(ClusterScanIT::dbsize).sum() < KEYS || dbsize(REPLICA_PORT) < KEYS
+                || !everyMasterHasAConnectedReplica()) {
             assertTrue(System.currentTimeMillis() < deadline, () -> "replicas never caught up: " + replicationReport());
             Thread.sleep(100);
+        }
+    }
+
+    /** A replica holding every key is not enough: a client reads the topology from CLUSTER NODES, and
+     * until each master lists a connected replica there, a replica-preferring read falls back to the
+     * master. That race made aReplicaPreferringPoolScansAndReadsTheReplicas fail now and then. */
+    private static boolean everyMasterHasAConnectedReplica() {
+        try (Node node = connect(CLUSTER_PORTS[0])) {
+            String[] lines = node.connection().sync().clusterNodes().split("\n");
+            java.util.Set<String> masters = new java.util.HashSet<>(), covered = new java.util.HashSet<>();
+            for (String line : lines) {
+                String[] f = line.trim().split(" ");
+                if (f.length < 8) {
+                    continue;
+                }
+                // Flags are a comma list such as "myself,master,nofailover"; match whole flags.
+                java.util.List<String> flags = java.util.Arrays.asList(f[2].split(","));
+                if (flags.contains("fail") || flags.contains("fail?") || flags.contains("handshake") || flags.contains("noaddr")) {
+                    continue;
+                }
+                if (flags.contains("master") && f.length > 8) {          // a master that owns slots
+                    masters.add(f[0]);
+                } else if (flags.contains("slave") && f[7].equals("connected")) {
+                    covered.add(f[3]);
+                }
+            }
+            return !masters.isEmpty() && covered.containsAll(masters);
         }
     }
 
