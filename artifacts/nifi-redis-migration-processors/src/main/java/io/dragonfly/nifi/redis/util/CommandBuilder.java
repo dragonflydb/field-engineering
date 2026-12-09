@@ -219,23 +219,33 @@ public final class CommandBuilder {
     private static CompletableFuture<Void> writeHash(
             RedisClusterAsyncCommands<byte[], byte[]> target, byte[] key, KeyRecord record, Long ttlMs, boolean keepFieldTtls,
             int writeChunkSize) {
-        List<CompletableFuture<?>> futures = new ArrayList<>();
-        futures.add(toCf(target.del(key)));
-        Map<byte[], byte[]> chunk = new LinkedHashMap<>();
-        for (Map.Entry<String, Object> entry : asMap(record.value).entrySet()) {
-            chunk.put(record.bytes(entry.getKey()), record.bytes(entry.getValue()));
-            if (chunk.size() == writeChunkSize) {
-                futures.add(toCf(target.hset(key, chunk)));
-                chunk = new LinkedHashMap<>();
+        return afterDel(target, key, () -> {
+            List<CompletableFuture<?>> futures = new ArrayList<>();
+            Map<byte[], byte[]> chunk = new LinkedHashMap<>();
+            for (Map.Entry<String, Object> entry : asMap(record.value).entrySet()) {
+                chunk.put(record.bytes(entry.getKey()), record.bytes(entry.getValue()));
+                if (chunk.size() == writeChunkSize) {
+                    futures.add(toCf(target.hset(key, chunk)));
+                    chunk = new LinkedHashMap<>();
+                }
             }
-        }
-        if (!chunk.isEmpty()) {
-            futures.add(toCf(target.hset(key, chunk)));
-        }
-        if (keepFieldTtls && record.fieldExpireAtMs != null) {
-            addFieldTtlFutures(target, key, record, futures);
-        }
-        return allOf(futures).thenCompose(v -> applyTtl(target, key, ttlMs));
+            if (!chunk.isEmpty()) {
+                futures.add(toCf(target.hset(key, chunk)));
+            }
+            if (keepFieldTtls && record.fieldExpireAtMs != null) {
+                addFieldTtlFutures(target, key, record, futures);
+            }
+            return allOf(futures);
+        }).thenCompose(v -> applyTtl(target, key, ttlMs));
+    }
+
+    /** DELs the key, and only once the DEL has answered sends the rebuild {@code commands} issue.
+     * Dragonfly can run a pipelined DEL after the next command on the same key when the two reach
+     * it in separate socket writes while other connections are busy, which deletes the key just
+     * rebuilt; Redis never does. The rebuild itself stays pipelined. */
+    private static CompletableFuture<Void> afterDel(RedisClusterAsyncCommands<byte[], byte[]> target, byte[] key,
+                                                    java.util.function.Supplier<CompletableFuture<Void>> commands) {
+        return toCf(target.del(key)).thenCompose(v -> commands.get());
     }
 
     /** HEXPIRE takes seconds and is the only relative form Dragonfly 2.0.2 has (no HPEXPIRE), so each
@@ -268,23 +278,25 @@ public final class CommandBuilder {
     private static CompletableFuture<Void> writeList(
             RedisClusterAsyncCommands<byte[], byte[]> target, byte[] key, KeyRecord record, Long ttlMs, int writeChunkSize) {
         byte[][] values = toByteArrays(record);
-        List<CompletableFuture<?>> futures = new ArrayList<>();
-        futures.add(toCf(target.del(key)));
-        for (byte[][] part : chunkArray(values, writeChunkSize)) {
-            futures.add(toCf(target.rpush(key, part)));
-        }
-        return allOf(futures).thenCompose(v -> applyTtl(target, key, ttlMs));
+        return afterDel(target, key, () -> {
+            List<CompletableFuture<?>> futures = new ArrayList<>();
+            for (byte[][] part : chunkArray(values, writeChunkSize)) {
+                futures.add(toCf(target.rpush(key, part)));
+            }
+            return allOf(futures);
+        }).thenCompose(v -> applyTtl(target, key, ttlMs));
     }
 
     private static CompletableFuture<Void> writeSet(
             RedisClusterAsyncCommands<byte[], byte[]> target, byte[] key, KeyRecord record, Long ttlMs, int writeChunkSize) {
         byte[][] values = toByteArrays(record);
-        List<CompletableFuture<?>> futures = new ArrayList<>();
-        futures.add(toCf(target.del(key)));
-        for (byte[][] part : chunkArray(values, writeChunkSize)) {
-            futures.add(toCf(target.sadd(key, part)));
-        }
-        return allOf(futures).thenCompose(v -> applyTtl(target, key, ttlMs));
+        return afterDel(target, key, () -> {
+            List<CompletableFuture<?>> futures = new ArrayList<>();
+            for (byte[][] part : chunkArray(values, writeChunkSize)) {
+                futures.add(toCf(target.sadd(key, part)));
+            }
+            return allOf(futures);
+        }).thenCompose(v -> applyTtl(target, key, ttlMs));
     }
 
     @SuppressWarnings("unchecked")
@@ -298,12 +310,13 @@ public final class CommandBuilder {
             byte[] member = record.bytes(entry.get("member"));
             scored[i] = ScoredValue.just(score, member);
         }
-        List<CompletableFuture<?>> futures = new ArrayList<>();
-        futures.add(toCf(target.del(key)));
-        for (ScoredValue<byte[]>[] part : chunkArray(scored, writeChunkSize)) {
-            futures.add(toCf(target.zadd(key, part)));
-        }
-        return allOf(futures).thenCompose(v -> applyTtl(target, key, ttlMs));
+        return afterDel(target, key, () -> {
+            List<CompletableFuture<?>> futures = new ArrayList<>();
+            for (ScoredValue<byte[]>[] part : chunkArray(scored, writeChunkSize)) {
+                futures.add(toCf(target.zadd(key, part)));
+            }
+            return allOf(futures);
+        }).thenCompose(v -> applyTtl(target, key, ttlMs));
     }
 
     /** Jackson writes an infinite score as the string "Infinity" or "-Infinity". */
@@ -311,11 +324,11 @@ public final class CommandBuilder {
         return value instanceof Number n ? n.doubleValue() : Double.parseDouble(String.valueOf(value));
     }
 
-    /** Dispatches every chunk (and, for list/set/zset, the leading DEL) as concurrent pipelined
-     * commands on the same connection rather than chaining them sequentially - Lettuce writes
-     * commands to the wire in call order regardless of when each completes, so ordering (DEL
-     * before any chunk; chunk N before chunk N+1 for list) is preserved without waiting for each
-     * one's reply before sending the next. A key with thousands of chunks would otherwise pay a
+    /** Dispatches every chunk as concurrent pipelined commands on the same connection rather than
+     * chaining them sequentially - Lettuce writes commands to the wire in call order regardless of
+     * when each completes, so chunk N goes before chunk N+1 for a list without waiting for each
+     * one's reply before sending the next. The leading DEL is the exception, see {@link #afterDel}.
+     * A key with thousands of chunks would otherwise pay a
      * full network round trip per chunk serially - against a remote target that turns a
      * multi-million-element key into a multi-minute write instead of one bounded by throughput,
      * and risks the borrowed connection being returned to the pool (by the caller's own timeout)
@@ -332,17 +345,21 @@ public final class CommandBuilder {
         return chunks;
     }
 
-    /** Pipelined like {@link #writeList}/{@link #writeSet}/{@link #writeZset} (see {@link
-     * #allOf}) rather than chained through {@code thenCompose} - a stream with many entries
-     * would otherwise pay a network round trip per XADD. Entry order and the DEL-before-XADD-
-     * before-XGROUP-CREATE ordering are still preserved because Lettuce writes commands to the
-     * wire in call order, not completion order. */
-    @SuppressWarnings("unchecked")
     private static CompletableFuture<Void> writeStream(
             RedisClusterAsyncCommands<byte[], byte[]> target, byte[] key, KeyRecord record, Long ttlMs) {
+        return afterDel(target, key, () -> streamRebuild(target, key, record)).thenCompose(v -> applyTtl(target, key, ttlMs));
+    }
+
+    /** Pipelined like {@link #writeList}/{@link #writeSet}/{@link #writeZset} (see {@link
+     * #allOf}) rather than chained through {@code thenCompose} - a stream with many entries
+     * would otherwise pay a network round trip per XADD. Entry order and the XADD-before-
+     * XGROUP-CREATE ordering are still preserved because Lettuce writes commands to the
+     * wire in call order, not completion order. */
+    @SuppressWarnings("unchecked")
+    private static CompletableFuture<Void> streamRebuild(
+            RedisClusterAsyncCommands<byte[], byte[]> target, byte[] key, KeyRecord record) {
         List<Object> entries = asList(record.value);
         List<CompletableFuture<?>> futures = new ArrayList<>();
-        futures.add(toCf(target.del(key)));
         String lastEntryId = null;
         for (Object o : entries) {
             Map<String, Object> entry = (Map<String, Object>) o;
@@ -391,7 +408,7 @@ public final class CommandBuilder {
             written = written.thenCompose(v -> toCf(target.dispatch(RawCommand.TIME, new ArrayOutput<>(ByteArrayCodec.INSTANCE), new CommandArgs<>(ByteArrayCodec.INSTANCE))))
                     .thenCompose(time -> claimPending(target, key, record, groups, targetClockOffsetMs(time)));
         }
-        return written.thenCompose(v -> applyTtl(target, key, ttlMs));
+        return written;
     }
 
     /** TIME answers seconds and microseconds; the offset maps this host's clock onto the target's. */
