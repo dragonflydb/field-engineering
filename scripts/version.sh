@@ -2,7 +2,7 @@
 # Single source of truth for this project's version string. Sourced by every top-level script
 # (not the *-lib.sh helper libraries, which are never run directly) so `--version`/startup output
 # stays in sync without hunting down the string in more than one place.
-R2DFLY_VERSION="r2dfly-A-014"
+R2DFLY_VERSION="r2dfly-A-015"
 
 # The NiFi version the NAR is built against. Every script that names a NiFi image or a standard
 # NiFi component bundle uses this, so a NiFi upgrade is one edit to <nifi.version> in the pom.
