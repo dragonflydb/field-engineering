@@ -43,11 +43,11 @@ class ModuleTypeHandlerIT {
 
     @Container
     static GenericContainer<?> sourceDragonfly =
-            new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest")).withExposedPorts(6379);
+            new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0")).withExposedPorts(6379);
 
     @Container
     static GenericContainer<?> targetDragonfly =
-            new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest")).withExposedPorts(6379);
+            new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0")).withExposedPorts(6379);
 
     private enum RawCommand implements ProtocolKeyword {
         TOPK_RESERVE("TOPK.RESERVE"), TOPK_INCRBY("TOPK.INCRBY"), TOPK_LIST("TOPK.LIST"), JSON_SET("JSON.SET");

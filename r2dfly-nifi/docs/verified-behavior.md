@@ -35,6 +35,10 @@ So the typed path reads field TTLs from the source with `HPTTL` and writes them 
 at one-second precision. A Dragonfly source has no `HPTTL`, so its field TTLs survive only on the
 RESTORE path. Guarded by `StreamHashFidelityIT` (Redis 8.10 and Valkey 9.1 sources).
 
+Dragonfly v2.1.0 reports one second more than was set: `HTTL` and `FIELDTTL` return 3601 right
+after `HEXPIRE key 3600 FIELDS 1 f`, where v2.0.2 returned 3599. Tested in December 2026.
+`RestoreFastPathIT` accepts up to 3601.
+
 ## Stream consumer state on Dragonfly
 
 - Work: `XGROUP CREATECONSUMER`; `XCLAIM` with `FORCE`, `TIME`, `RETRYCOUNT` and `JUSTID`;
@@ -87,6 +91,15 @@ Dragonfly reports one of the three items with count 0 where Redis Stack reports 
 writing straight to Dragonfly with `TOPK.ADD` or with `TOPK.INCRBY`, so r2dfly's TopK rebuild
 cannot avoid it, and which item gets 0 depends on the order the items are written. The list of
 items always matches.
+
+Dragonfly v2.1.0 can also lose a TopK key outright. In two of four headless runs of 300 TopK keys
+(December 2026), `TOPK.INCRBY` failed with "no such key" for one key, right after the same
+connection's `DEL` and `TOPK.RESERVE` for it succeeded. A `MONITOR` capture showed the three
+commands in order on r2dfly's only connection, with no other client connected. A direct replay of
+the same commands (more than 80,000 attempts over RESP2 and RESP3, batched and one command per
+write) never failed, so the trigger is not known. `ModuleTypeHandler` rebuilds such a key once more,
+one awaited command at a time, before dead-lettering it. With that retry, six runs of 300 keys
+copied every key, and the retry fired five times.
 
 ## Keyspace notifications from Redis 8 module commands
 

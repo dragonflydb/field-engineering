@@ -53,7 +53,7 @@ class ClusterTopologyIT {
             + "--cluster-node-timeout 60000 --cluster-replica-no-failover yes --daemonize yes --save ''";
 
     private static final GenericContainer<?> DRAGONFLY =
-            new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest")).withExposedPorts(6379);
+            new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0")).withExposedPorts(6379);
 
     static {
         DRAGONFLY.start();

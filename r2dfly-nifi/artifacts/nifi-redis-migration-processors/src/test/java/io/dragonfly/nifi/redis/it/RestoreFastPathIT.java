@@ -53,7 +53,7 @@ class RestoreFastPathIT {
     static GenericContainer<?> redis8 = new GenericContainer<>(DockerImageName.parse("redis:latest")).withExposedPorts(6379);
 
     @Container
-    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest"))
+    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0"))
             .withExposedPorts(6379);
 
     private enum RawCommand implements ProtocolKeyword {
@@ -74,7 +74,9 @@ class RestoreFastPathIT {
         assertEquals(new Counters(14, 1, 0), counters);
         List<Long> ttl = fieldTtls(dragonfly, "hash:fieldttl");
         assertEquals(1, ttl.size(), "the typed path copies field TTLs");
-        assertTrue(ttl.get(0) > 3590 && ttl.get(0) <= 3600, "field TTL " + ttl.get(0));
+        // Dragonfly 2.1 reports 3601 right after HEXPIRE ... 3600 (2.0.2 reported 3599), so allow one
+        // second of rounding either way.
+        assertTrue(ttl.get(0) > 3590 && ttl.get(0) <= 3601, "field TTL " + ttl.get(0));
     }
 
     @Test

@@ -109,7 +109,10 @@ Things to know about a headless run:
   `~/.cache/r2dfly`, and every run builds the NAR (`deploy-to-nifi.sh --build-only`).
 - Each run keeps its flow, log (`headless.log`) and dead-letter records in
   `./r2dfly-headless-<migration-id>`, or in `--work-dir`.
-- It does not copy search indexes, and it scans with one partition.
+- It does not copy search indexes, and it scans with one partition. When the source has search
+  indexes, it names them in a warning before the copy starts.
+- It checks that it can reach the source and the target before starting, and stops with the
+  name of the one it cannot reach.
 - `localhost` in a connection string means the container runtime's host (on macOS, its VM).
 - `HEADLESS_JVM_OPTS` passes options to the engine's JVM, for example
   `HEADLESS_JVM_OPTS=-Xmx4g`.

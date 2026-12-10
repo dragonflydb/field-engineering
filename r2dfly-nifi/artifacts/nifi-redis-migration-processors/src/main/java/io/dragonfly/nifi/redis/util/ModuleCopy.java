@@ -28,7 +28,8 @@ public enum ModuleCopy {
             "tsdb-type", NOT_SUPPORTED_BY_DRAGONFLY,
             "tdis-type", NOT_SUPPORTED_BY_DRAGONFLY,
             "graphdata", NOT_SUPPORTED_BY_DRAGONFLY,
-            "vectorset", NOT_SUPPORTED_BY_DRAGONFLY);
+            "vectorset", NOT_SUPPORTED_BY_DRAGONFLY,
+            "array", NOT_SUPPORTED_BY_DRAGONFLY);
 
     public static ModuleCopy of(String type) {
         return BY_TYPE.getOrDefault(type.toLowerCase(), RESTORE_ONLY);

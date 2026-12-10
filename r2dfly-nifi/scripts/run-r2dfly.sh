@@ -602,7 +602,7 @@ if [[ "$DFLY_TO_DFLY" != "true" && "$KEY_TYPES_GIVEN" == "true" ]]; then
     case "$kt_lower" in
       mbbloom--|mbbloomcf|cmsk-type)
         echo "warning: $kt keys are copied only by DUMP/RESTORE, which Dragonfly 2.0.2 rejects from Redis; rejected keys are dead-lettered with the reason" >&2 ;;
-      tsdb-type|tdis-type|graphdata|vectorset)
+      tsdb-type|tdis-type|graphdata|vectorset|array)
         echo "warning: $kt is not supported by Dragonfly; its keys are dead-lettered, not copied" >&2 ;;
       *)
         echo "warning: $kt is not a type this tool rebuilds; its keys are tried with DUMP/RESTORE and dead-lettered if the target rejects them" >&2 ;;
