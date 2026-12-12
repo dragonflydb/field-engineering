@@ -31,3 +31,7 @@ target/
 
 # Release zips (build-release.sh)
 dist/
+
+# Python bytecode
+__pycache__/
+*.pyc
