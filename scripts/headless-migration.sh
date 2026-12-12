@@ -94,6 +94,16 @@ done
 [[ "$SOURCE_CONNECTION_STRING" == rediss://* ]] && SOURCE_REQUIRE_TLS=true
 [[ "$TARGET_CONNECTION_STRING" == rediss://* ]] && TARGET_REQUIRE_TLS=true
 SOURCE_REQUIRE_TLS="${SOURCE_REQUIRE_TLS:-false}" TARGET_REQUIRE_TLS="${TARGET_REQUIRE_TLS:-false}"
+echo "==> checking connections"
+check_connection "source" "$(redis_lib_extract_host "$SOURCE_CONNECTION_STRING")" "$SOURCE_CONNECTION_STRING"
+check_connection "target" "$(redis_lib_extract_host "$TARGET_CONNECTION_STRING")" "$TARGET_CONNECTION_STRING"
+# The headless flow has no search-index processors. Say so when the source has indexes, rather
+# than finishing with exit 0 and an index that silently never reached the target.
+SOURCE_INDEXES="$(redis_cli "$(redis_lib_extract_host "$SOURCE_CONNECTION_STRING")" "$SOURCE_CONNECTION_STRING" FT._LIST 2>/dev/null | tr -d '\r' | grep -v -i '^ERR\|unknown command' | tr '\n' ' ' | sed 's/ *$//')" || true
+if [[ -n "$SOURCE_INDEXES" ]]; then
+  echo "warning: the source has search indexes ($SOURCE_INDEXES). A headless copy does not copy them;" >&2
+  echo "  their hashes and JSON keys are copied, but the indexes must be created on the target, or use simple-migration.sh." >&2
+fi
 KEY_TYPES="${KEY_TYPES:-$DEFAULT_KEY_TYPES}" DISALLOW_KEY_TYPES="${DISALLOW_KEY_TYPES:-}"
 TOPK_MODE="${TOPK_MODE:-exact}" DFLY_TO_DFLY=false
 redis_lib_resolve_key_types || exit 1

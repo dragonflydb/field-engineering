@@ -51,7 +51,7 @@ class BinaryDataIT {
 
     private static final GenericContainer<?> SOURCE = new GenericContainer<>(DockerImageName.parse("redis:7.4")).withExposedPorts(6379);
     private static final GenericContainer<?> DRAGONFLY =
-            new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest")).withExposedPorts(6379);
+            new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0")).withExposedPorts(6379);
 
     private static final byte[] BINARY_KEY = {(byte) 0xff, 0x01, 'k'};
     private static final byte[] BINARY = {0x00, (byte) 0xff, (byte) 0xfe, (byte) 0x80, 'v'};

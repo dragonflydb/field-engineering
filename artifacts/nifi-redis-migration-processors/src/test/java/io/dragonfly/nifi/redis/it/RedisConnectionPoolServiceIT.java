@@ -28,7 +28,7 @@ class RedisConnectionPoolServiceIT {
             .withExposedPorts(6379);
 
     @Container
-    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:latest"))
+    static GenericContainer<?> dragonfly = new GenericContainer<>(DockerImageName.parse("docker.dragonflydb.io/dragonflydb/dragonfly:v2.1.0"))
             .withExposedPorts(6379);
 
     @Test

@@ -450,6 +450,14 @@ public class ModuleTypeHandler extends AbstractProcessor {
             logger.warn("TOPK.INCRBY batch {} failed for key {}", batch.index, keyString(batch.item), cause);
         }
 
+        // Dragonfly 2.1 has been seen to answer TOPK.INCRBY with "no such key" right after the same
+        // connection's DEL and TOPK.RESERVE for that key succeeded, about once per 300 keys, with no
+        // other client touching the key (r2dfly e2e test, 2026-12-09). Rebuild such a key once
+        // more, one awaited command at a time, before dead-lettering it.
+        failedItems.entrySet().removeIf(e -> e.getValue().contains("no such key")
+                && retryTopKRebuild(targetPool, e.getKey(), infoByItem.get(e.getKey()), listByItem.get(e.getKey()),
+                        batchTimeoutMs, logger));
+
         List<Item> succeeded = new ArrayList<>();
         for (Item item : reserved) {
             if (nonEmpty.contains(item) && failedItems.containsKey(item)) {
@@ -460,6 +468,30 @@ public class ModuleTypeHandler extends AbstractProcessor {
             session.transfer(item.flowFile, REL_SUCCESS);
         }
         applyTtlBatch(targetPool, succeeded, batchTimeoutMs, logger);
+    }
+
+    /** Rebuilds one TopK key with DEL, TOPK.RESERVE and its TOPK.INCRBY calls, each awaited before
+     * the next is sent. Returns whether every command succeeded. */
+    private static boolean retryTopKRebuild(DragonflyConnectionPoolService targetPool, Item item, Map<String, String> info,
+                                            List<Map.Entry<String, Long>> counts, long batchTimeoutMs, ComponentLog logger) {
+        return targetPool.withRawConnection(conn -> {
+            try {
+                long k = Long.parseLong(info.getOrDefault("k", "50"));
+                long width = Long.parseLong(info.getOrDefault("width", "8"));
+                long depth = Long.parseLong(info.getOrDefault("depth", "7"));
+                double decay = Double.parseDouble(info.getOrDefault("decay", "0.9"));
+                RawModuleCommands.del(conn, item.targetKey).get(batchTimeoutMs, TimeUnit.MILLISECONDS);
+                RawModuleCommands.topkReserve(conn, item.targetKey, k, width, depth, decay).get(batchTimeoutMs, TimeUnit.MILLISECONDS);
+                for (List<Map.Entry<byte[], Long>> chunk : chunkForIncrBy(counts)) {
+                    RawModuleCommands.topkIncrBy(conn, item.targetKey, chunk).get(batchTimeoutMs, TimeUnit.MILLISECONDS);
+                }
+                logger.warn("TopK key {} was missing after TOPK.RESERVE; rebuilt it on retry", keyString(item));
+                return true;
+            } catch (Exception e) {
+                logger.warn("TopK retry failed for key {}", keyString(item), e);
+                return false;
+            }
+        });
     }
 
     /** One TOPK.INCRBY call's worth of item/increment pairs for one item's reconstruction -
