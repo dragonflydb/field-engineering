@@ -7,6 +7,7 @@ Field engineering projects for Dragonfly. Each project lives in its own top-leve
 | Folder | What it is | Upstream |
 |---|---|---|
 | [`r2dfly-nifi`](./r2dfly-nifi) | Migrates data from Redis or Valkey to Dragonfly on Apache NiFi | [owentechnologist/r2dfly-nifi](https://github.com/owentechnologist/r2dfly-nifi) |
+| [`dragonfly-py-sql`](./dragonfly-py-sql) | Python SQL driver that runs queries through Dragonfly search indexes on JSON or HASH data | [owentechnologist/dragonfly-py-sql](https://github.com/owentechnologist/dragonfly-py-sql) |
 
 ## Update a project from its upstream
 
