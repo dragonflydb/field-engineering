@@ -1,0 +1,66 @@
+# Agent load check. From this folder:
+#   docker compose up --build --exit-code-from metrics
+# The report lands in runs/<timestamp>/report.html. See README.md.
+name: load-check
+
+services:
+  dragonfly:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.0   # reports dragonfly_version df-v2.2.0
+    # Snapshot to a volume on shutdown, so the default agent's demo data loads once.
+    command: ["--proactor_threads=4", "--logtostderr", "--dir=/data", "--dbfilename=loadcheck"]
+    ulimits: {memlock: -1}
+    volumes: [dragonfly-data:/data]
+    stop_grace_period: 2m   # time to write the snapshot on shutdown
+    # Check often while starting, then rarely: Dragonfly counts each check's PING,
+    # and the report compares its counters with the proxy's.
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      start_period: 120s
+      start_interval: 1s
+      interval: 1h
+
+  metrics:
+    build: ./metrics
+    depends_on:
+      dragonfly: {condition: service_healthy}
+    environment:
+      DRAGONFLY_HOST: dragonfly            # snapshots go here directly, not through the proxy
+      DRAGONFLY_PORT: "6379"
+      STORE_PROXY_PORT: "6379"             # the agent's REDIS_URL points here
+      MODEL_PROXY_PORT: "8080"             # the agent's model base URL points here
+      MODEL_UPSTREAM: ${MODEL_UPSTREAM:-https://api.anthropic.com}
+    volumes:
+      - ./tasks.yaml:/config/tasks.yaml:ro
+      - ./prefix-map.yaml:/config/prefix-map.yaml:ro
+      - ./runs:/runs
+      # Only needed when tasks.yaml runs tasks as a command (agent.command):
+      # - /var/run/docker.sock:/var/run/docker.sock
+
+  # Swap this service for your own agent. It must read REDIS_URL and a model base
+  # URL, and take a task over HTTP or as a command. See agents/template/README.md.
+  agent:
+    build:
+      context: ./agents/default
+      additional_contexts:
+        # The default agent's source, pinned to one commit of Dragonfly's public example. Set
+        # HARNESS_CONTEXT to a local checkout to test changes to the agent.
+        harness: ${HARNESS_CONTEXT:-https://github.com/dragonflydb/dragonfly-examples.git#b30fa930c09340e41aaf4f8447d6e7ce1a2e8148:dads-dragonfly-agentic-data-service}
+    depends_on: [metrics]
+    env_file: .env   # LLM_API_KEY and LLM_MODEL; copy .env.example
+    environment:
+      REDIS_URL: redis://metrics:6379
+      LLM_BASE_URL: http://metrics:8080/v1/
+      # Model settings the white paper runs used.
+      LLM_EXTRA_BODY_TUNING: "false"
+      LLM_TEMPERATURE_CHAT: "1"
+      LLM_TEMPERATURE_EXTRACTION: "1"
+      LLM_TEMPERATURE_TOOLS: "1"
+      TOOL_CHOICE_FIRST_ROUND: auto
+      EMBEDDING_DEVICE: cpu
+      DFLY_TOOL_MAX_ROUNDS: "5"
+      TOKEN_LIMIT: "16384"
+      TOOL_JSON_NUDGE_ENABLED: "false"
+      HF_HUB_OFFLINE: "1"          # the embedding model is baked into the image
+
+volumes:
+  dragonfly-data:

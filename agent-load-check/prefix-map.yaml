@@ -1,0 +1,42 @@
+# Key prefix -> component, for the report's "components" table.
+#
+# Rules are checked in order and the first match wins. A rule matches when the
+# command's first key starts with `prefix`, and, if `commands` is set, when the
+# command is one of them. `background: true` marks timer-driven polling, which the
+# agent does whether or not a task is running; per-task figures leave it out and
+# the report shows it separately. Keys no rule matches are grouped by their first
+# two colon-separated segments, so a different agent still gets a useful table.
+#
+# These rules describe the default agent, DADS in dragonflydb/dragonfly-examples (namespace
+# "dflyrissystemharness:", conversational-agent/settings.py). Write your own for
+# your agent, or delete them all to group by raw prefix.
+
+rules:
+  # Background polling. The request-queue workers and the auditor poll every
+  # registered session's streams, and the scheduler claims due jobs on a timer.
+  - {name: Request queue polling, prefix: "dflyrissystemharness:session:", commands: [XREADGROUP, XGROUP], background: true}
+  - {name: Request queue polling, prefix: "dflyrissystemharness:choreo:", commands: [SMEMBERS], background: true}
+  - {name: Scheduler polling, prefix: "dflyrissystemharness:scheduler:due", commands: [EVAL, EVALSHA], background: true}
+
+  # Per-task work.
+  - {name: Checkpoints (session state), prefix: "dflyrissystemharness:checkpoint"}  # checkpoint, checkpoint_write, checkpoint_latest
+  - {name: Checkpoints (session state), prefix: "write_keys_zset:"}
+  - {name: Request queue, prefix: "dflyrissystemharness:session:"}
+  - {name: Request queue, prefix: "dflyrissystemharness:choreo:"}
+  - {name: "Memory, knowledge, and session settings", prefix: "dflyrissystemharness:store"}  # store and store_vectors
+  - {name: Tool log, prefix: "dflyrissystemharness:toollog:"}
+  - {name: Tool log, prefix: "dflyrissystemharness:idx_tool_log"}
+  - {name: Tool log, prefix: "dflyrissystemharness:decision:"}
+  - {name: Audit, prefix: "dflyrissystemharness:audit:"}
+  - {name: Audit, prefix: "dflyrissystemharness:idx_audit"}
+  - {name: Token rankings, prefix: "topk:"}
+  - {name: Semantic cache, prefix: "dflyrissystemharness:llm_semantic_cache"}
+  - {name: Accounts and API keys, prefix: "dflyrissystemharness:account:"}
+  - {name: Scheduler, prefix: "dflyrissystemharness:scheduler:"}
+  - {name: Guardrails, prefix: "dflyrissystemharness:cardinality_override:"}
+  - {name: Workaround counters, prefix: "dflyrissystemharness:workaround_counts"}
+  - {name: Dataset queries (tools), prefix: "idx_musicequipment_reviews"}
+  - {name: Dataset queries (tools), prefix: "review:"}
+
+  # Commands with no key: connection setup, MULTI/EXEC, FT._LIST, PING.
+  - {name: "No key (connection, transactions)", prefix: "", exact: true}

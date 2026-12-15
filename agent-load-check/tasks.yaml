@@ -1,0 +1,53 @@
+# What the load check runs, and how it talks to the agent.
+#
+# The runner creates N simulated agents for each concurrency level. Each one runs
+# `setup` once (not measured), then every task in `tasks` in order, all N starting
+# together. Strings may use {placeholders}:
+#   {agent_id}    unique per simulated agent, e.g. lc-1700000000-c10-3
+#   {session_id}  unique per simulated agent, e.g. lc-1700000000-c10-3-s
+#   {task_input}  the task's `input`
+#   {payload}     the task's `payload` (a whole JSON value; use it alone in a string)
+#   anything saved by a setup step's `save`, and anything in `vars`
+#
+# This file drives the default agent (the DADS conversational
+# agent) through its JSON API, the way the white paper's runs did.
+
+agent:
+  base_url: http://agent:9026
+  # The runner waits for this before starting. On first start the default agent
+  # loads its demo data, which takes most of an hour on CPU.
+  ready: {method: GET, path: /, status: [200], timeout_s: 10800}
+  vars: {password: load-check-pw}
+  setup:
+    - {method: POST, path: /user/new, form: {user_id: "{agent_id}", password: "{password}", role: user}, status: [200, 303]}
+    - {method: POST, path: "/u/{agent_id}/api/key", basic: ["{agent_id}", "{password}"], status: [200], save: {api_key: api_key}}
+  task:
+    method: POST
+    path: "/u/{agent_id}/api/chat/{session_id}"
+    bearer: "{api_key}"
+    json: "{payload}"
+    timeout_s: 900
+    status: [200]
+    # The JSON API answers 200 even when the turn failed; its "status" field says.
+    json_ok: {field: status, equals: ok}
+  # An agent that takes a task as a command instead of over HTTP replaces `task`
+  # with `command`, run inside the agent container (see agents/template/README.md):
+  # command: ["python", "/app/run_task.py", "{task_input}"]
+
+tasks:
+  - name: top-five-products
+    input: Which five products have the most reviews, and what is the average overall rating for each?
+    payload:
+      input: Which five products have the most reviews, and what is the average overall rating for each?
+      tool_mode: true
+      sql_wizard: {table: idx_musicequipment_reviews, columns: [asin, overall]}
+      datasets: [idx_musicequipment_reviews]
+
+concurrency: [1, 10]   # simulated agents per run
+warmup_tasks: 1        # tasks run once before measuring (starts lazy subprocesses and indexes); not counted
+idle_s: 60             # idle window with no tasks, to measure background polling
+settle_s: 5            # wait after the last answer before the after-snapshot
+bench_commands: 1000   # per command type, for the proxy-overhead measurement
+
+# Starting values for the report's projection. The reader can change them in report.html.
+projection: {agents: 1000, task_interval_s: 30, retention_days: 7}
