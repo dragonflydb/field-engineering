@@ -1,3 +1,5 @@
+**This application is provided as an example and demonstration for users wishing to monitor and deploy multiple Dragonfly instances.  It is NOT SUPPORTED by the core Dragonfly team but will continue to be updated and enriched by the field team on a BEST EFFORT basis so that it can be useful to Dragonfly users.**
+
 # Dragonfly Fleet Manager
 
 Dragonfly Fleet Manager is a web UI for managing a fleet of Dragonfly instances, whether standalone or part of a cluster. On Linux it can start native processes; on other platforms it can run containers with podman (assuming podman is installed). It can also install Dragonfly on remote VMs over ssh.
