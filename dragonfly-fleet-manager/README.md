@@ -1,0 +1,92 @@
+# Dragonfly Fleet Manager
+
+Dragonfly Fleet Manager is a web UI for managing a fleet of Dragonfly instances, whether standalone or part of a cluster. On Linux it can start native processes; on other platforms it can run containers with podman (assuming podman is installed). It can also install Dragonfly on remote VMs over ssh.
+
+# Python Environment Setup
+This project uses [uv](https://docs.astral.sh/uv/). Install it once:
+
+```
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+On windows:
+
+```
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+`uv run` creates the `.venv` and installs dependencies from `pyproject.toml` / `uv.lock` automatically; no activation needed.
+
+## start the program using default listen port of 8080:
+
+```
+uv run app.py
+```
+
+## specify a listen port for this webapp:
+
+```
+uv run app.py --bottle_listen_port 8011
+```
+
+## cluster mode
+
+"Start Local Instance", "Start Podman Container" and "Install on Remote VM" each have a "Cluster mode" checkbox, unchecked by default. Unchecked, the instance runs standalone and accepts reads and writes as soon as it starts. Checked, it starts with `--cluster_mode=yes` and rejects key commands (`ERR Cluster is not yet configured`) until it receives a cluster config: use "Init Cluster" on the first node, then "Attach Node" and "Move Slots" to add more. Connect to a cluster with `redis-cli -c` so it follows `MOVED` redirects. Remote VM nodes remember their mode, so "Start" brings them back up the same way.
+
+"Cluster Topology" shows the result of `CLUSTER SHARDS` from the first node in the node list that answers it, and names that node. Only nodes started with `--cluster_mode=yes` or `--cluster_mode=emulated` answer. An emulated node reports itself as a one-shard cluster made of itself and its replication upstream, so the table can show a replication pair that is not a cluster.
+
+## podman containers
+
+"Connection" is the name of a podman connection, as listed by `podman system connection list`. Leave it blank to use podman's default connection, which on a Mac is the local podman machine.
+
+"Start Podman Container" sets the number of Dragonfly threads with its "Threads" field (`--proactor_threads`, default 2). Each thread needs 256MB of "MaxMem", so 1GB allows at most 4 threads; the app refuses a combination that Dragonfly would not start with.
+
+## passwords
+
+"Start Local Instance", "Start Podman Container" and "Install on Remote VM" each have a "Password" field. When set, the instance starts with `--requirepass=<password>`. For a node that is already running, enter its password in "Add Existing Node"; adding a listed node again replaces its password, and leaving the field blank clears it. The app uses each node's password for every connection it makes, and passes it as `masterauth` to nodes that replicate from it. Passwords cannot contain spaces.
+
+Passwords are stored in plain text in `nodes.json`. On remote VMs the password is part of the systemd unit, which is readable only by root. It is also visible to anyone who can list processes on the host running the instance. Commands shown in the output log display it as `***`. The cluster actions ("Init Cluster", "Attach Node", "Move Slots") do not support passwords.
+
+## installing on remote VMs
+
+"Install on Remote VM" runs over `ssh` from the machine running this app, installs the dragonfly release binary to `/usr/local/bin`, and runs each port as a systemd service named `dragonfly-<port>`. Re-running it is safe: it skips the download when the version is already installed and restarts only when something changed.
+
+Each VM needs:
+- Linux with systemd, on x86_64 or aarch64
+- key-based ssh access that works non-interactively (`ssh <target> true` must not prompt); hosts in `~/.ssh/config` can be used by alias, or give the path to a private key (e.g. an AWS `.pem`) in the "SSH private key" field; the key must not be readable by others (`chmod 600`)
+- passwordless sudo for the ssh user
+- outbound HTTPS to github.com, and the dragonfly port reachable from this machine and from the other nodes
+
+## instance metrics
+
+Every 5 seconds the app reads `INFO` from each node and keeps the last 5 minutes per node in memory. "Instance Metrics" shows memory used (% of maxmemory), CPU, ops/sec, hit ratio, evictions/sec, clients and blocked clients, each with a sparkline. A value past its threshold turns amber. Edit the thresholds under "Warning thresholds"; they are saved to `thresholds.json` and apply to all nodes. Leave a field blank to turn that warning off.
+
+Click a node's metrics card to open a new tab with a broader set of metrics for that node, modeled on the dragonfly-operator [Grafana dashboard](https://github.com/dragonflydb/dragonfly-operator/blob/main/monitoring/grafana-dashboard.json): uptime, role, commands/sec, memory used and max, network input and output, keys and expiring keys, new connections/sec, hits and misses/sec, expired keys/sec, and replication lag.
+
+## replication
+
+The "Replication" section sets up master-replica replication between nodes in the node list:
+- **Replicate**: pick a replica and the node to replicate from. The replica discards its own data and copies the upstream's. The upstream can be a master, or a replica started with "Cascading replication" to form a chain (A → B → C).
+- **Promote**: stops a replica from replicating and makes it a master again; it keeps the data it has.
+
+"Cascading replication" on the start and install forms adds `--experimental_cascaded_partial_sync=true`, which Dragonfly requires on any replica that other nodes replicate from. The flag is experimental. It is set at startup, so a node needs it before it can serve as a middle link in a chain.
+
+The replica connects to its upstream itself, using the upstream's address from the node list. If that address only works from this machine (for example `localhost` when the replica runs in a container or on another VM), enter the address the replica can reach in "Upstream address as the replica sees it".
+
+Each node in the node list shows its role: "replica of host:port", or "master · N replicas" for a master with replicas. A node's detail page includes a "Replication lag" tile and a "Replication" panel, both read from `INFO REPLICATION`:
+- On a replica: the upstream, link status, seconds since last contact with the upstream, whether a full sync is in progress, the replication offset, replicated writes/sec, when the offset last moved, and reconnects (partial syncs / attempts). The lag tile charts the seconds since last contact, and the "Replication offset" and "Replicated writes/sec" tiles chart the offset and its rate.
+- On a master: each connected replica with its state and lag. The lag tile charts the largest lag.
+
+A replica that other nodes replicate from does not list those replicas in its own `INFO`, so lag for the later links in a chain appears only on each replica's own page. Dragonfly does not report how many bytes a replica is behind, so lag is measured in seconds.
+
+A replica's offset (`slave_repl_offset`) counts the writes it has applied, so it only means something when compared across samples. The replica's detail page compares the samples from its 5-minute history:
+- **Rate**: "Replicated writes/sec" is the change in offset between polls divided by the time between them.
+- **Stall**: the offset stays still when the upstream takes no writes. If the link is up and the offset has not moved for 60 seconds, the page warns that replication has stalled if the upstream is taking writes. The link can stay `up` while the upstream is frozen, so link status alone does not reveal a stall.
+- **Full resync**: if the offset goes backwards, the replica reconnected and probably did a full resync; this happens, for example, when the upstream restarts. The page warns how long ago it happened.
+- **Reconnects**: when `psync_attempts` exceeds `psync_successes`, the page warns how many reconnects fell back to a full sync instead of resuming with a partial sync.
+
+A restarted replica resumes at its upstream's offset and resets its reconnect counts, so its "Uptime" tile is the place to spot a replica restart. On a master, the offset tiles show "–" because masters do not report an offset.
+
+## License
+
+This project is licensed under the Apache License 2.0. See [`LICENSE`](LICENSE).

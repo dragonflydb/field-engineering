@@ -1,0 +1,7 @@
+# runtime state written by the app
+nodes.json
+thresholds.json
+# downloaded on first cluster action
+cluster_mgr.py
+.venv/
+__pycache__/

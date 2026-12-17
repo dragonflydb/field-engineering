@@ -9,6 +9,7 @@ Field engineering projects for Dragonfly. Each project lives in its own top-leve
 | [`r2dfly-nifi`](./r2dfly-nifi) | Migrates data from Redis or Valkey to Dragonfly on Apache NiFi | [owentechnologist/r2dfly-nifi](https://github.com/owentechnologist/r2dfly-nifi) |
 | [`dragonfly-py-sql`](./dragonfly-py-sql) | Python SQL driver that runs queries through Dragonfly search indexes on JSON or HASH data | [owentechnologist/dragonfly-py-sql](https://github.com/owentechnologist/dragonfly-py-sql) |
 | [`agent-load-check`](./agent-load-check) | Counts every command an AI agent sends to Redis, Valkey, or Dragonfly, and reports its load | None. This folder is the source. |
+| [`dragonfly-fleet-manager`](./dragonfly-fleet-manager) | Web UI that starts, installs, replicates and monitors Dragonfly instances, locally, in podman, or on VMs over ssh | None. This folder is the source. |
 
 ## Update a project from its upstream
 

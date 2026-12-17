@@ -1,0 +1,9 @@
+[project]
+name = "dragonfly-fleet-manager"
+version = "0.1.0"
+description = "Web UI for managing a fleet of Dragonfly instances, standalone, replicated or clustered"
+requires-python = ">=3.12"
+dependencies = [
+    "bottle>=0.12.25",
+    "redis>=4.4.4",
+]

@@ -1,0 +1,1538 @@
+#!/usr/bin/env python3
+"""Dragonfly Fleet Manager — Bottle web UI"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, NamedTuple
+
+import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
+from bottle import Bottle, request, response, run
+
+import remote
+
+app = Bottle()
+
+# Nodes in nodes.json are keyed by (host, port) and carry a runtime:
+#   external: registered by hand, not started by this UI
+#   local:    a dragonfly process started by this UI (tracked in `processes`)
+#   podman:   a container, identified by container_name/podman_connection (blank = podman's default connection)
+#   ssh:      a systemd service on a remote VM, see remote.py (ssh_target, ssh_key, version, flags, cluster_mode)
+# Any node may carry a password (sent as AUTH, and as masterauth to its replicas) and, when started by
+# this UI, cascading (lets other nodes replicate from it while it is itself a replica).
+processes = {}  # (host, port) -> {proc, pid}
+jobs = {}  # id -> {log: [str], done: bool, ok: bool}, for long-running remote installs
+alive = {}  # (host, port) -> bool, refreshed in the background by poll_nodes()
+last_info = {}  # (host, port) -> INFO from the latest poll, for nodes that answered
+history = {}  # (host, port) -> deque of {metric name: value}, newest last
+POLL_SECONDS = 5
+HISTORY_LEN = 60  # 5 minutes of samples
+
+NODES_FILE = "nodes.json"
+THRESHOLDS_FILE = "thresholds.json"
+CLUSTER_MGR = "cluster_mgr.py"
+CLUSTER_MGR_URL = "https://github.com/dragonflydb/dragonfly/raw/main/tools/cluster_mgr.py"
+
+
+def load_nodes():
+    try:
+        with open(NODES_FILE) as f:
+            loaded = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    for n in loaded:
+        legacy_local = n.pop("local", False)
+        n.setdefault("runtime", "podman" if n.get("container_name") else "local" if legacy_local else "external")
+        if n["runtime"] == "ssh":
+            n.setdefault("cluster_mode", True)  # installs used to always start in cluster mode
+    return loaded
+
+
+def save_nodes(nodes_list):
+    with open(NODES_FILE, "w") as f:
+        json.dump(nodes_list, f)
+
+
+def node_key(n):
+    return (n["host"], int(n["port"]))
+
+
+def find_node(key):
+    return next((n for n in nodes if node_key(n) == key), None)
+
+
+nodes = load_nodes()
+save_nodes(nodes)
+
+
+def ensure_cluster_mgr():
+    if not os.path.exists(CLUSTER_MGR):
+        try:
+            urllib.request.urlretrieve(CLUSTER_MGR_URL, CLUSTER_MGR)
+        except Exception as e:
+            return False, str(e)
+    return True, None
+
+
+def run_cluster_mgr(*args):
+    ok, err = ensure_cluster_mgr()
+    if not ok:
+        return "", f"Failed to download cluster_mgr.py: {err}", 1
+    try:
+        result = subprocess.run(
+            [sys.executable, CLUSTER_MGR] + list(args),
+            capture_output=True, text=True, timeout=30,
+        )
+        return result.stdout, result.stderr, result.returncode
+    except subprocess.TimeoutExpired:
+        return "", "Command timed out after 30s", 1
+    except Exception as e:
+        return "", str(e), 1
+
+
+def podman(connection, *args):
+    return ["podman", *(["--connection", connection] if connection else []), *args]
+
+
+def printable(cmd):
+    return re.sub(r"--requirepass=\S+", "--requirepass=***", " ".join(cmd))
+
+
+def run_job(cmd, stdin_text, on_success=None):
+    job_id = str(len(jobs) + 1)
+    job = jobs[job_id] = {"log": [printable(cmd)], "done": False, "ok": False}
+
+    def work():
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            proc.stdin.write(stdin_text)
+            proc.stdin.close()
+            for line in proc.stdout:
+                job["log"].append(line.rstrip())
+            job["ok"] = proc.wait() == 0
+            if job["ok"] and on_success:
+                on_success()
+        except Exception as e:
+            job["log"].append(str(e))
+        job["done"] = True
+
+    threading.Thread(target=work, daemon=True).start()
+    return job_id
+
+
+def connect(host, port, timeout):
+    n = find_node((host, int(port)))
+    # redis-py retries by default, which turns one unreachable host into a ~15s stall
+    return redis.Redis(host=host, port=int(port), password=n.get("password") if n else None,
+                       socket_connect_timeout=timeout, socket_timeout=timeout, decode_responses=True,
+                       retry=Retry(NoBackoff(), 0))
+
+
+def dragonfly_flags(node):
+    return [flag for flag, on in (("--cluster_mode=yes", node.get("cluster_mode")),
+                                  ("--experimental_cascaded_partial_sync=true", node.get("cascading")),
+                                  (f"--requirepass={node.get('password')}", node.get("password"))) if on]
+
+
+def read_password(data):
+    password = data.get("password", "").strip()
+    # flags are joined with spaces on the way to systemd, so a space would split the flag
+    if any(c.isspace() for c in password):
+        raise ValueError("password must not contain spaces")
+    return password
+
+
+def ping_node(host, port):
+    try:
+        return connect(host, port, 1).ping()
+    except Exception:
+        return False
+
+
+class Metric(NamedTuple):
+    label: str
+    unit: str
+    warn_when: str | None  # "above" or "below" the threshold; None = informational only
+    default_threshold: float | None
+    # (current INFO, INFO from the previous poll or None, seconds between them) -> value or None
+    value: Callable[[dict, dict | None, float], float | None]
+
+
+def per_second(field):
+    return lambda cur, prev, dt: (cur[field] - prev[field]) / dt if prev else None
+
+
+def cpu_pct(cur, prev, dt):
+    if not prev:
+        return None
+    used = lambda info: info["used_cpu_sys"] + info["used_cpu_user"]
+    return 100 * (used(cur) - used(prev)) / dt
+
+
+def hit_ratio(cur, prev, dt):
+    if not prev:
+        return None
+    hits = cur["keyspace_hits"] - prev["keyspace_hits"]
+    lookups = hits + cur["keyspace_misses"] - prev["keyspace_misses"]
+    return 100 * hits / lookups if lookups else None
+
+
+METRICS = {
+    "memory_pct": Metric("Memory used", "%", "above", 80,
+                         lambda cur, prev, dt: 100 * cur["used_memory"] / cur["maxmemory"] if cur.get("maxmemory") else None),
+    "cpu_pct": Metric("CPU Percent", "%", "above", 80, cpu_pct),
+    # thread_count is the proactor thread count, which defaults to the number of CPUs
+    "cpu_count": Metric("CPU Count", "", None, None, lambda cur, prev, dt: cur["thread_count"]),
+    "ops_per_sec": Metric("Ops/sec", "", "above", None, lambda cur, prev, dt: cur["instantaneous_ops_per_sec"]),
+    "hit_ratio": Metric("Hit ratio", "%", "below", 80, hit_ratio),
+    "evictions_per_sec": Metric("Evictions/sec", "", "above", 0, per_second("evicted_keys")),
+    "connected_clients": Metric("Clients", "", "above", 1000, lambda cur, prev, dt: cur["connected_clients"]),
+    "blocked_clients": Metric("Blocked clients", "", "above", 0, lambda cur, prev, dt: cur["blocked_clients"]),
+}
+
+
+def replicas_of(info):
+    # INFO lists each connected replica as slave0, slave1, ...; redis-py parses each into a dict
+    return [v for k, v in info.items() if k.startswith("slave") and isinstance(v, dict)]
+
+
+def replication_lag(cur, prev, dt):
+    # a replica reports seconds since it last heard from its upstream; a master, each replica's lag
+    if cur["role"] != "master":
+        return cur["master_last_io_seconds_ago"] if cur["master_link_status"] == "up" else None
+    return max((r["lag"] for r in replicas_of(cur)), default=None)
+
+
+def keyspace_total(field):
+    return lambda cur, prev, dt: sum(v[field] for k, v in cur.items() if k.startswith("db") and isinstance(v, dict))
+
+
+# Shown only on the per-node detail page; mirrors the panels of dragonfly-operator's
+# monitoring/grafana-dashboard.json, computed from INFO instead of Prometheus
+DETAIL_METRICS = {
+    "uptime": Metric("Uptime", "s", None, None, lambda cur, prev, dt: cur["uptime_in_seconds"]),
+    "is_master": Metric("Is master", "bool", None, None, lambda cur, prev, dt: cur["role"] == "master"),
+    "commands_per_sec": Metric("Commands executed/sec", "", None, None, per_second("total_commands_processed")),
+    "used_memory": Metric("Memory used (bytes)", "B", None, None, lambda cur, prev, dt: cur["used_memory"]),
+    "max_memory": Metric("Memory max (bytes)", "B", None, None, lambda cur, prev, dt: cur["maxmemory"]),
+    "net_in_per_sec": Metric("Network input", "B/s", None, None, per_second("total_net_input_bytes")),
+    "net_out_per_sec": Metric("Network output", "B/s", None, None, per_second("total_net_output_bytes")),
+    "keys": Metric("Keys", "", None, None, keyspace_total("keys")),
+    "expiring_keys": Metric("Expiring keys", "", None, None, keyspace_total("expires")),
+    "connections_per_sec": Metric("New connections/sec", "", None, None, per_second("total_connections_received")),
+    "hits_per_sec": Metric("Hits/sec", "", None, None, per_second("keyspace_hits")),
+    "misses_per_sec": Metric("Misses/sec", "", None, None, per_second("keyspace_misses")),
+    "expired_per_sec": Metric("Expired keys/sec", "", None, None, per_second("expired_keys")),
+    "replication_lag": Metric("Replication lag", "s", None, None, replication_lag),
+    # a replica's offset counts the writes it has applied; masters do not report one
+    "repl_offset": Metric("Replication offset", "", None, None, lambda cur, prev, dt: cur["slave_repl_offset"]),
+    "replicated_per_sec": Metric("Replicated writes/sec", "", None, None, per_second("slave_repl_offset")),
+}
+ALL_METRICS = {**METRICS, **DETAIL_METRICS}
+
+
+def load_thresholds():
+    try:
+        with open(THRESHOLDS_FILE) as f:
+            saved = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        saved = {}
+    return {name: saved.get(name, m.default_threshold) for name, m in METRICS.items()}
+
+
+thresholds = load_thresholds()
+
+
+def breached(name, value):
+    limit = thresholds.get(name)
+    if value is None or limit is None:
+        return False
+    return value > limit if METRICS[name].warn_when == "above" else value < limit
+
+
+def sample(cur, prev, dt):
+    values = {}
+    for name, m in ALL_METRICS.items():
+        try:
+            v = m.value(cur, prev, dt)
+        except (KeyError, TypeError, ZeroDivisionError):
+            v = None
+        # a negative rate means the node restarted and its counters reset
+        values[name] = None if v is None or v < 0 else round(v, 1)
+    return values
+
+
+def probe(key):
+    try:
+        return connect(*key, 1).info()
+    except Exception:
+        return None
+
+
+def poll_nodes():
+    global alive, last_info
+    previous = {}  # (host, port) -> (time, INFO)
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        while True:
+            keys = [node_key(n) for n in nodes]
+            infos = dict(zip(keys, pool.map(probe, keys)))
+            now = time.time()
+            alive = {k: info is not None for k, info in infos.items()}
+            for k in set(history) - set(keys):
+                del history[k]
+            for k, info in infos.items():
+                if info is None:
+                    continue
+                t0, prev = previous.get(k, (now, None))
+                history.setdefault(k, deque(maxlen=HISTORY_LEN)).append(sample(info, prev, now - t0))
+            last_info = {k: info for k, info in infos.items() if info is not None}
+            previous = {k: (now, info) for k, info in last_info.items()}
+            time.sleep(POLL_SECONDS)
+
+
+def is_alive(n):
+    key = node_key(n)
+    return alive[key] if key in alive else ping_node(*key)
+
+
+def replication(n):
+    info = last_info.get(node_key(n)) if is_alive(n) else None
+    if not info:
+        return None
+    if info["role"] == "master":
+        return {"role": "master", "replicas": replicas_of(info)}
+    return {"role": "replica", "upstream": f"{info['master_host']}:{info['master_port']}",
+            "link": info.get("master_link_status"), "last_io_seconds": info.get("master_last_io_seconds_ago"),
+            "syncing": bool(info.get("master_sync_in_progress")), "offset": info.get("slave_repl_offset"),
+            "psync_attempts": info.get("psync_attempts"), "psync_successes": info.get("psync_successes"),
+            **offset_trend([s["repl_offset"] for s in history.get(node_key(n), [])])}
+
+
+def offset_trend(offsets):
+    """How long the offset has been still, and when it last went backwards, over the history window.
+
+    A still offset with the link up means stalled replication if the upstream is taking writes;
+    a drop means the replica started over from a new upstream history, i.e. a full resync."""
+    still = 0
+    for older, newer in zip(reversed(offsets[:-1]), reversed(offsets[1:])):
+        if older != newer:
+            break
+        still += 1
+    drops = [i for i in range(1, len(offsets))
+             if None not in (offsets[i - 1], offsets[i]) and offsets[i] < offsets[i - 1]]
+    return {"window_seconds": max(len(offsets) - 1, 0) * POLL_SECONDS,
+            "still_seconds": still * POLL_SECONDS,
+            "resync_seconds_ago": (len(offsets) - 1 - drops[-1]) * POLL_SECONDS if drops else None}
+
+
+def get_topology(host, port):
+    """Fetch CLUSTER SHARDS from the given node and return a normalised list."""
+    try:
+        shards = connect(host, port, 2).execute_command("CLUSTER", "SHARDS")
+        result = []
+        for shard in (shards or []):
+            # Response is a flat alternating key/value list at each level
+            if isinstance(shard, (list, tuple)):
+                sd = {shard[i]: shard[i + 1] for i in range(0, len(shard) - 1, 2)}
+            else:
+                sd = shard
+            slots_raw = sd.get("slots", [])
+            slot_ranges = [f"{slots_raw[i]}-{slots_raw[i+1]}" for i in range(0, len(slots_raw), 2)]
+            for node_raw in (sd.get("nodes") or []):
+                if isinstance(node_raw, (list, tuple)):
+                    nd = {node_raw[i]: node_raw[i + 1] for i in range(0, len(node_raw) - 1, 2)}
+                else:
+                    nd = node_raw
+                result.append({
+                    "host": nd.get("ip", nd.get("endpoint", "unknown")),
+                    "port": nd.get("port", 0),
+                    "role": nd.get("role", "unknown"),
+                    "slots": ", ".join(slot_ranges) or "none",
+                })
+        return result
+    except Exception:
+        return []
+
+
+# ── Routes ─────────────────────────────────────────────────────────────────────
+
+@app.route("/")
+def index():
+    return DASHBOARD_HTML
+
+
+@app.route("/api/nodes", method="GET")
+def api_get_nodes():
+    response.content_type = "application/json"
+    result = []
+    for n in nodes:
+        proc = processes.get(node_key(n))
+        result.append({
+            "host": n["host"],
+            "port": n["port"],
+            "runtime": n["runtime"],
+            "alive": is_alive(n),
+            "managed": proc is not None,
+            "pid": proc["pid"] if proc else None,
+            "container_name": n.get("container_name"),
+            "podman_connection": n.get("podman_connection"),
+            "ssh_target": n.get("ssh_target"),
+            "version": n.get("version"),
+            "replication": replication(n),
+        })
+    return json.dumps(result)
+
+
+@app.route("/api/nodes/add", method="POST")
+def api_add_node():
+    response.content_type = "application/json"
+    data = request.json or {}
+    host = data.get("host", "localhost").strip()
+    port = int(data.get("port", 6379))
+    try:
+        password = read_password(data)
+    except ValueError as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    n = find_node((host, port))
+    if not n:
+        n = {"host": host, "port": port, "runtime": "external"}
+        nodes.append(n)
+    if password:
+        n["password"] = password
+    else:
+        n.pop("password", None)
+    save_nodes(nodes)
+    return json.dumps({"ok": True})
+
+
+@app.route("/api/nodes/forget", method="POST")
+def api_forget_node():
+    response.content_type = "application/json"
+    data = request.json or {}
+    host = data.get("host", "").strip()
+    port = int(data.get("port", 0))
+    nodes[:] = [n for n in nodes if node_key(n) != (host, port)]
+    save_nodes(nodes)
+    return json.dumps({"ok": True})
+
+
+@app.route("/api/nodes/start", method="POST")
+def api_start_node():
+    response.content_type = "application/json"
+    data = request.json or {}
+    port = int(data.get("port", 6379))
+    maxmemory = data.get("maxmemory", "").strip()
+    extra = data.get("flags", "").strip()
+    try:
+        settings = dict(cluster_mode=bool(data.get("cluster_mode")), cascading=bool(data.get("cascading")),
+                        password=read_password(data))
+    except ValueError as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+    key = ("localhost", port)
+    if key in processes:
+        return json.dumps({"ok": False, "error": f"Port {port} is already managed"})
+
+    cmd = ["dragonfly", f"--port={port}", "--bind=0.0.0.0", *dragonfly_flags(settings)]
+    if maxmemory:
+        cmd.append(f"--maxmemory={maxmemory}")
+    if extra:
+        cmd += extra.split()
+
+    try:
+        proc = subprocess.Popen(cmd)
+        processes[key] = {"proc": proc, "pid": proc.pid}
+        n = find_node(key)
+        if n:
+            nodes.remove(n)
+        nodes.append({"host": "localhost", "port": port, "runtime": "local", **{k: v for k, v in settings.items() if v}})
+        save_nodes(nodes)
+        return json.dumps({"ok": True, "pid": proc.pid, "cmd": printable(cmd)})
+    except FileNotFoundError:
+        return json.dumps({"ok": False, "error": "dragonfly binary not found in $PATH"})
+    except Exception as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+
+@app.route("/api/nodes/start-podman", method="POST")
+def api_start_podman():
+    response.content_type = "application/json"
+    data = request.json or {}
+    connection = data.get("connection", "").strip()
+    name = data.get("name", "").strip()
+    port = int(data.get("port", 6379))
+    maxmemory_gb = int(data.get("maxmemory_gb", 1))
+    threads = int(data.get("threads", 2))
+    host = data.get("host", "localhost").strip()
+    try:
+        settings = dict(cluster_mode=bool(data.get("cluster_mode")), cascading=bool(data.get("cascading")),
+                        password=read_password(data))
+    except ValueError as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+    if not name:
+        return json.dumps({"ok": False, "error": "container name is required"})
+    # dragonfly exits at startup unless maxmemory gives each thread at least 256MiB
+    if threads < 1 or maxmemory_gb * 4 < threads:
+        return json.dumps({"ok": False, "error": f"{maxmemory_gb}GB is too small for {threads} threads: "
+                                                 f"allow 256MB per thread, i.e. at most {maxmemory_gb * 4} threads"})
+
+    cmd = [
+        *podman(connection, "run", "-d", "--name", name),
+        "-p", f"{port}:{port}",
+        "--ulimit", "memlock=-1",
+        "docker.dragonflydb.io/dragonflydb/dragonfly",
+        "--lua_allow_undeclared_auto_correct=true",
+        f"--port={port}",
+        "--maxmemory", f"{maxmemory_gb}gb",
+        f"--proactor_threads={threads}",
+        *dragonfly_flags(settings),
+    ]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            return json.dumps({"ok": False, "error": result.stderr.strip(), "cmd": printable(cmd)})
+        container_id = result.stdout.strip()
+        entry = {"host": host, "port": port, "runtime": "podman",
+                 "container_name": name, "podman_connection": connection, **{k: v for k, v in settings.items() if v}}
+        if not find_node((host, port)):
+            nodes.append(entry)
+            save_nodes(nodes)
+        return json.dumps({"ok": True, "container_id": container_id[:12], "cmd": printable(cmd)})
+    except FileNotFoundError:
+        return json.dumps({"ok": False, "error": "podman not found in $PATH"})
+    except subprocess.TimeoutExpired:
+        return json.dumps({"ok": False, "error": "podman run timed out after 60s"})
+    except Exception as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+
+@app.route("/api/nodes/install", method="POST")
+def api_install_node():
+    response.content_type = "application/json"
+    data = request.json or {}
+    target = data.get("ssh_target", "").strip()
+    if not target:
+        return json.dumps({"ok": False, "error": "ssh target is required"})
+    host = data.get("host", "").strip() or target.split("@")[-1]
+    ssh_key = os.path.expanduser(data.get("ssh_key", "").strip())
+    if ssh_key and not os.path.isfile(ssh_key):
+        return json.dumps({"ok": False, "error": f"ssh key file not found: {ssh_key}"})
+    port = int(data.get("port", 6379))
+    maxmemory = data.get("maxmemory", "").strip()
+    flags = " ".join(filter(None, [f"--maxmemory={maxmemory}" if maxmemory else "",
+                                   data.get("flags", "").strip()]))
+
+    n = find_node((host, port))
+    if n and n["runtime"] not in ("external", "ssh"):
+        return json.dumps({"ok": False, "error": f"{host}:{port} is already a {n['runtime']} node"})
+    try:
+        version = data.get("version", "").strip() or remote.latest_version()
+    except Exception as e:
+        return json.dumps({"ok": False, "error": f"could not look up the latest release: {e}"})
+
+    try:
+        password = read_password(data)
+    except ValueError as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    settings = dict(runtime="ssh", ssh_target=target, ssh_key=ssh_key, version=version, flags=flags,
+                    cluster_mode=bool(data.get("cluster_mode")), cascading=bool(data.get("cascading")),
+                    password=password)
+
+    # only list the node once the install succeeds, so a failed install leaves nothing behind
+    def register():
+        m = find_node((host, port))
+        if not m:
+            m = {"host": host, "port": port}
+            nodes.append(m)
+        m.update(settings)
+        save_nodes(nodes)
+
+    node = {"port": port, **settings}
+    cmd = remote.install_command(node, dragonfly_flags(node))
+    return json.dumps({"ok": True, "version": version,
+                       "job": run_job(cmd, remote.INSTALL_SCRIPT, register)})
+
+
+@app.route("/api/nodes/start-ssh", method="POST")
+def api_start_ssh():
+    response.content_type = "application/json"
+    data = request.json or {}
+    n = find_node((data.get("host", "").strip(), int(data.get("port", 0))))
+    if not n or n["runtime"] != "ssh":
+        return json.dumps({"ok": False, "error": "not an ssh node"})
+    return json.dumps({"ok": True, "job": run_job(remote.install_command(n, dragonfly_flags(n)), remote.INSTALL_SCRIPT)})
+
+
+@app.route("/api/nodes/uninstall", method="POST")
+def api_uninstall_node():
+    response.content_type = "application/json"
+    data = request.json or {}
+    n = find_node((data.get("host", "").strip(), int(data.get("port", 0))))
+    if not n or n["runtime"] != "ssh":
+        return json.dumps({"ok": False, "error": "not an ssh node"})
+
+    def forget():
+        nodes.remove(n)
+        save_nodes(nodes)
+
+    return json.dumps({"ok": True, "job": run_job(remote.uninstall_command(n), remote.UNINSTALL_SCRIPT, forget)})
+
+
+@app.route("/api/jobs/<job_id>", method="GET")
+def api_job(job_id):
+    response.content_type = "application/json"
+    job = jobs.get(job_id)
+    if not job:
+        return json.dumps({"ok": False, "error": f"unknown job {job_id}"})
+    since = int(request.query.get("since", 0))
+    return json.dumps({"log": job["log"][since:], "done": job["done"], "ok": job["ok"]})
+
+
+def stop_local(n):
+    entry = processes.pop(node_key(n), None)
+    if not entry:
+        return {"ok": False, "error": f"Port {n['port']} is not managed by this UI"}
+    try:
+        entry["proc"].terminate()
+        entry["proc"].wait(timeout=5)
+    except Exception:
+        pass
+    return {"ok": True}
+
+
+def stop_podman(n):
+    out_lines = []
+    for action in ("stop", "rm"):
+        r = subprocess.run(
+            podman(n.get("podman_connection"), action, n["container_name"]),
+            capture_output=True, text=True, timeout=30,
+        )
+        out_lines.append(f"podman {action}: {(r.stdout or r.stderr).strip()}")
+    nodes.remove(n)
+    save_nodes(nodes)
+    return {"ok": True, "output": "\n".join(out_lines)}
+
+
+def stop_ssh(n):
+    try:
+        r = subprocess.run(remote.stop_command(n), capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "ssh timed out after 30s"}
+    if r.returncode != 0:
+        return {"ok": False, "error": (r.stderr or r.stdout).strip()}
+    return {"ok": True}
+
+
+STOPPERS = {"local": stop_local, "podman": stop_podman, "ssh": stop_ssh}
+
+
+@app.route("/api/nodes/stop", method="POST")
+def api_stop_node():
+    response.content_type = "application/json"
+    data = request.json or {}
+    host, port = data.get("host", "localhost").strip(), int(data.get("port", 0))
+    n = find_node((host, port))
+    stop = STOPPERS.get(n["runtime"]) if n else None
+    if not stop:
+        return json.dumps({"ok": False, "error": f"{host}:{port} is not managed by this UI"})
+    return json.dumps(stop(n))
+
+
+@app.route("/api/cluster/init", method="POST")
+def api_cluster_init():
+    response.content_type = "application/json"
+    data = request.json or {}
+    stdout, stderr, code = run_cluster_mgr(
+        "--action=config_single_remote",
+        f'--target_host={data.get("host", "localhost").strip()}',
+        f'--target_port={int(data.get("port", 6379))}',
+    )
+    return json.dumps({"ok": code == 0, "stdout": stdout, "stderr": stderr})
+
+
+@app.route("/api/cluster/attach", method="POST")
+def api_cluster_attach():
+    response.content_type = "application/json"
+    data = request.json or {}
+    stdout, stderr, code = run_cluster_mgr(
+        "--action=attach",
+        f'--target_host={data.get("target_host", "localhost").strip()}',
+        f'--target_port={int(data.get("target_port", 6379))}',
+        f'--attach_host={data.get("attach_host", "localhost").strip()}',
+        f'--attach_port={int(data.get("attach_port", 6380))}',
+    )
+    return json.dumps({"ok": code == 0, "stdout": stdout, "stderr": stderr})
+
+
+@app.route("/api/cluster/move", method="POST")
+def api_cluster_move():
+    response.content_type = "application/json"
+    data = request.json or {}
+    stdout, stderr, code = run_cluster_mgr(
+        "--action=move",
+        f'--target_host={data.get("target_host", "localhost").strip()}',
+        f'--target_port={int(data.get("target_port", 6379))}',
+        f'--slot_start={int(data.get("slot_start", 0))}',
+        f'--slot_end={int(data.get("slot_end", 16383))}',
+    )
+    return json.dumps({"ok": code == 0, "stdout": stdout, "stderr": stderr})
+
+
+@app.route("/api/topology", method="GET")
+def api_topology():
+    response.content_type = "application/json"
+    for n in nodes:
+        if is_alive(n):
+            topo = get_topology(*node_key(n))
+            if topo:
+                return json.dumps({"source": f"{n['host']}:{n['port']}", "nodes": topo})
+    return json.dumps({"source": None, "nodes": []})
+
+
+@app.route("/api/replication/start", method="POST")
+def api_replication_start():
+    response.content_type = "application/json"
+    data = request.json or {}
+    n = find_node((data.get("host", "").strip(), int(data.get("port", 0))))
+    up = find_node((data.get("upstream_host", "").strip(), int(data.get("upstream_port", 0))))
+    if not n or not up:
+        return json.dumps({"ok": False, "error": "pick a replica and an upstream from the node list"})
+    if n is up:
+        return json.dumps({"ok": False, "error": "a node cannot replicate from itself"})
+    # the replica dials the upstream itself, so the address this UI uses may not work from there
+    address = data.get("upstream_address", "").strip() or f"{up['host']}:{up['port']}"
+    up_host, _, up_port = address.rpartition(":")
+    try:
+        r = connect(*node_key(n), 30)
+        r.config_set("masterauth", up.get("password", ""))
+        r.execute_command("REPLICAOF", up_host, int(up_port))
+        return json.dumps({"ok": True})
+    except Exception as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+
+@app.route("/api/replication/promote", method="POST")
+def api_replication_promote():
+    response.content_type = "application/json"
+    data = request.json or {}
+    n = find_node((data.get("host", "").strip(), int(data.get("port", 0))))
+    if not n:
+        return json.dumps({"ok": False, "error": "not in the node list"})
+    try:
+        connect(*node_key(n), 5).execute_command("REPLICAOF", "NO", "ONE")
+        return json.dumps({"ok": True})
+    except Exception as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+
+@app.route("/api/nodes/<host>/<port:int>/info", method="GET")
+def api_node_info(host, port):
+    response.content_type = "application/json"
+    try:
+        info = connect(host, port, 2).info()
+        return json.dumps({
+            "version": info.get("dragonfly_version", info.get("redis_version", "N/A")),
+            "uptime_in_seconds": info.get("uptime_in_seconds", "N/A"),
+            "used_memory_human": info.get("used_memory_human", "N/A"),
+            "used_memory_rss_human": info.get("used_memory_rss_human", "N/A"),
+            "connected_clients": info.get("connected_clients", "N/A"),
+            "total_commands_processed": info.get("total_commands_processed", "N/A"),
+            "role": info.get("role", "N/A"),
+        })
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
+def node_metrics(n, metrics):
+    samples = list(history.get(node_key(n), []))
+    up = is_alive(n)
+    latest = samples[-1] if samples and up else {}
+    return {
+        "host": n["host"],
+        "port": n["port"],
+        "alive": up,
+        "series": {name: [s[name] for s in samples] for name in metrics},
+        "warnings": [name for name in metrics if breached(name, latest.get(name))],
+    }
+
+
+def metric_defs(metrics):
+    return [{"name": name, "label": m.label, "unit": m.unit, "warn_when": m.warn_when,
+             "threshold": thresholds.get(name)} for name, m in metrics.items()]
+
+
+@app.route("/api/metrics", method="GET")
+def api_metrics():
+    response.content_type = "application/json"
+    return json.dumps({"metrics": metric_defs(METRICS), "nodes": [node_metrics(n, METRICS) for n in nodes]})
+
+
+@app.route("/api/nodes/<host>/<port:int>/metrics", method="GET")
+def api_node_metrics(host, port):
+    response.content_type = "application/json"
+    n = find_node((host, port))
+    if not n:
+        return json.dumps({"error": f"{host}:{port} is not in the node list"})
+    return json.dumps({"metrics": metric_defs(ALL_METRICS), "node": node_metrics(n, ALL_METRICS),
+                       "replication": replication(n)})
+
+
+@app.route("/node/<host>/<port:int>")
+def node_page(host, port):
+    return NODE_HTML
+
+
+@app.route("/api/thresholds", method="POST")
+def api_set_thresholds():
+    response.content_type = "application/json"
+    data = request.json or {}
+    try:
+        updates = {name: None if data[name] in (None, "") else float(data[name])
+                   for name in METRICS if name in data}
+    except (TypeError, ValueError) as e:
+        return json.dumps({"ok": False, "error": f"thresholds must be numbers: {e}"})
+    thresholds.update(updates)
+    with open(THRESHOLDS_FILE, "w") as f:
+        json.dump(thresholds, f)
+    return json.dumps({"ok": True, "thresholds": thresholds})
+
+
+# ── Dashboard HTML ──────────────────────────────────────────────────────────────
+
+PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, sans-serif; font-size: 14px; background: #0d1117; color: #e6edf3; }
+  h1 { padding: 16px 24px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 18px; }
+  h1 span { color: #58a6ff; }
+  h1 .fleet-stat { float: right; font-size: 12px; font-weight: normal; color: #8b949e; line-height: 22px; letter-spacing: .08em; }
+  h1 .fleet-stat b { color: #e6edf3; font-size: 16px; letter-spacing: 0; margin-left: 6px; font-variant-numeric: tabular-nums; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #8b949e; margin-bottom: 12px; }
+  h3 { font-size: 13px; color: #8b949e; margin: 16px 0 8px; }
+  .layout { display: grid; grid-template-columns: 320px 1fr; gap: 0; height: calc(100vh - 51px); }
+  .panel { padding: 20px; overflow-y: auto; border-right: 1px solid #30363d; }
+  .main { display: flex; flex-direction: column; gap: 0; overflow-y: auto; }
+  .section { padding: 20px; border-bottom: 1px solid #30363d; }
+  .node-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px;
+               border-radius: 6px; margin-bottom: 4px; background: #161b22; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .dot.up { background: #3fb950; }
+  .dot.down { background: #f85149; }
+  .node-label { flex: 1; font-family: monospace; font-size: 13px; }
+  .badge { font-size: 11px; padding: 2px 6px; border-radius: 10px; background: #21262d; color: #8b949e; }
+  .badge.primary { background: #1f3d5c; color: #58a6ff; }
+  .badge.container { background: #2d1f5c; color: #b48cff; }
+  .badge.ssh { background: #1f3d2a; color: #3fb950; }
+  .badge.repl { background: #3d2f1f; color: #d29922; }
+  .btn { padding: 5px 12px; border: 1px solid #30363d; border-radius: 6px; cursor: pointer;
+          background: #21262d; color: #e6edf3; font-size: 12px; }
+  .btn:hover { background: #30363d; }
+  .btn.danger { border-color: #f85149; color: #f85149; }
+  .btn.danger:hover { background: #3d1a1a; }
+  .btn.primary { border-color: #1f6feb; background: #1f6feb; color: #fff; }
+  .btn.primary:hover { background: #388bfd; }
+  .form-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: #8b949e; }
+  input { padding: 5px 8px; border: 1px solid #30363d; border-radius: 6px; background: #161b22;
+          color: #e6edf3; font-size: 13px; width: 100%; }
+  input:focus { outline: none; border-color: #58a6ff; }
+  select { padding: 5px 8px; border: 1px solid #30363d; border-radius: 6px; background: #161b22;
+           color: #e6edf3; font-size: 13px; }
+  .fw { width: 100%; }
+  .check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #8b949e; padding-bottom: 6px; cursor: pointer; }
+  .check input { width: auto; }
+  details { margin-bottom: 8px; }
+  details summary { cursor: pointer; padding: 8px 12px; background: #161b22; border-radius: 6px;
+                     list-style: none; display: flex; justify-content: space-between;
+                     border: 1px solid #30363d; font-size: 13px; }
+  details summary:hover { background: #21262d; }
+  details summary::after { content: "+"; color: #58a6ff; }
+  details[open] summary::after { content: "−"; }
+  details .inner { padding: 16px; border: 1px solid #30363d; border-top: none;
+                    border-radius: 0 0 6px 6px; background: #0d1117; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; padding: 6px 10px; font-size: 11px; text-transform: uppercase;
+        letter-spacing: .06em; color: #8b949e; border-bottom: 1px solid #30363d; }
+  td { padding: 8px 10px; border-bottom: 1px solid #21262d; font-size: 13px; font-family: monospace; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: #161b22; }
+  #log { background: #010409; border: 1px solid #30363d; border-radius: 6px; padding: 12px;
+          font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 220px;
+          overflow-y: auto; color: #8b949e; min-height: 60px; }
+  .log-ok { color: #3fb950; }
+  .log-err { color: #f85149; }
+  .node-info-popup { display: none; font-size: 11px; color: #8b949e; margin-top: 4px;
+                      padding: 6px 8px; background: #010409; border-radius: 4px;
+                      font-family: monospace; }
+  .empty-state { color: #484f58; font-size: 13px; padding: 12px 0; }
+  .warn-count { font-size: 11px; color: #d29922; text-transform: none; letter-spacing: 0; }
+  .metric-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; margin-top: 12px; }
+  .metric-card { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 10px 12px; }
+  .metric-card.warn { border-color: #d29922; }
+  .metric-card.clickable { cursor: pointer; }
+  .metric-card.clickable:hover { border-color: #58a6ff; }
+  .metric-card.down { opacity: .55; }
+  .metric-card-head { display: flex; align-items: center; gap: 8px; font-family: monospace; font-size: 13px; margin-bottom: 8px; }
+  .tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+  .tile { padding: 6px 8px; border-radius: 4px; background: #0d1117; border: 1px solid transparent; }
+  .tile.warn { border-color: #d29922; }
+  .tile-label { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: #8b949e; }
+  .tile-value { font-size: 16px; font-variant-numeric: tabular-nums; }
+  .tile.warn .tile-value { color: #d29922; }
+  .spark { display: block; width: 100%; height: 24px; margin-top: 2px; }
+  .spark path { fill: none; stroke: #58a6ff; stroke-width: 1.5; }
+  .tile.warn .spark path { stroke: #d29922; }
+  .spark line { stroke: #d29922; stroke-width: 1; stroke-dasharray: 3 3; }
+  .threshold-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+"""
+
+PAGE_JS = """const $ = id => document.getElementById(id);
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+async function api(method, path, body) {
+  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  if (body) opts.body = JSON.stringify(body);
+  const res = await fetch(path, opts);
+  return res.json();
+}
+
+function bytes(v) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let i = 0;
+  while (Math.abs(v) >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${+v.toFixed(1)} ${units[i]}`;
+}
+
+function duration(s) {
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${Math.floor(s % 60)}s` : `${s}s`;
+}
+
+function fmt(v, unit) {
+  if (v === null || v === undefined) return '–';
+  if (unit === 'B') return bytes(v);
+  if (unit === 'B/s') return `${bytes(v)}/s`;
+  if (unit === 's') return duration(v);
+  if (unit === 'bool') return v ? 'yes' : 'no';
+  return `${v}${unit}`;
+}
+
+function sparkline(values, threshold) {
+  const pts = values.map((v, i) => [i, v]).filter(([, v]) => v !== null);
+  if (pts.length < 2) return '<svg class="spark"></svg>';
+  const ys = pts.map(([, v]) => v);
+  let lo = Math.min(...ys), hi = Math.max(...ys);
+  if (hi === lo) { hi += 1; lo -= 1; }
+  const x = i => (i / (values.length - 1) * 100).toFixed(1);
+  const y = v => (22 - (v - lo) / (hi - lo) * 20).toFixed(1);
+  const d = pts.map(([i, v], k) => `${k ? 'L' : 'M'}${x(i)},${y(v)}`).join(' ');
+  const line = threshold !== null && threshold >= lo && threshold <= hi
+    ? `<line x1="0" x2="100" y1="${y(threshold)}" y2="${y(threshold)}" vector-effect="non-scaling-stroke"/>` : '';
+  return `<svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none">${line}<path d="${d}" vector-effect="non-scaling-stroke"/></svg>`;
+}
+
+function tiles(metrics, n) {
+  return metrics.map(m => {
+    const values = n.series[m.name];
+    const latest = n.alive && values.length ? values[values.length - 1] : null;
+    const warn = n.warnings.includes(m.name);
+    const limit = m.threshold === null ? '' : `${m.warn_when === 'above' ? '>' : '<'} ${m.threshold}${m.unit}`;
+    return `<div class="tile ${warn ? 'warn' : ''}">
+      <div class="tile-label"><span>${escHtml(m.label)}</span><span>${escHtml(limit)}</span></div>
+      <div class="tile-value">${fmt(latest, m.unit)}</div>
+      ${sparkline(values, m.threshold)}
+    </div>`;
+  }).join('');
+}
+"""
+
+NODE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dragonfly Node Metrics</title>
+<style>
+""" + PAGE_CSS + """  .section { max-width: 1200px; }
+  .tiles { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+  .tile { padding: 10px 12px; background: #161b22; border-color: #30363d; }
+  .tile-value { font-size: 20px; }
+  .spark { height: 60px; }
+  table { max-width: 720px; }
+  .repl-warn { max-width: 720px; margin-top: 8px; padding: 8px 10px; border: 1px solid #d29922; border-radius: 6px; color: #d29922; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>Dragonfly Node &nbsp;<span id="node-name"></span></h1>
+<div class="section">
+  <h2>All Metrics &nbsp;<span id="node-status" style="font-size:11px;color:#484f58;text-transform:none;letter-spacing:0"></span></h2>
+  <div id="tiles" class="tiles"><div class="empty-state">Loading…</div></div>
+</div>
+<div class="section">
+  <h2>Replication</h2>
+  <div id="replication"><div class="empty-state">Loading…</div></div>
+</div>
+<script>
+""" + PAGE_JS + """
+const [, , host, port] = location.pathname.split('/').map(decodeURIComponent);
+$('node-name').textContent = `${host}:${port}`;
+document.title = `${host}:${port} · Dragonfly`;
+
+async function refresh() {
+  const d = await api('GET', `/api/nodes/${encodeURIComponent(host)}/${port}/metrics`);
+  if (d.error) { $('tiles').innerHTML = `<div class="empty-state">${escHtml(d.error)}</div>`; return; }
+  $('node-status').textContent = d.node.alive ? 'last 5 minutes, refreshed every 5s' : 'node is down';
+  $('tiles').innerHTML = tiles(d.metrics, d.node);
+  series = d.node.series;
+  $('replication').innerHTML = replicationHtml(d.replication);
+}
+
+const STALL_SECONDS = 60;
+let series = {};
+const latest = name => (series[name] || []).at(-1) ?? null;
+
+function replicationHtml(r) {
+  if (!r) return '<div class="empty-state">No replication data: the node is down or has not been polled yet.</div>';
+  const rows = pairs => `<table><tbody>${pairs.map(([k, v]) =>
+    `<tr><td style="color:#8b949e;width:220px">${k}</td><td>${escHtml(v)}</td></tr>`).join('')}</tbody></table>`;
+  let html = '';
+  if (r.role === 'replica') {
+    html += rows([
+      ['Role', 'replica'],
+      ['Replicating from', r.upstream],
+      ['Link', r.link],
+      ['Last contact with upstream', fmt(r.last_io_seconds, 's') + ' ago'],
+      ['Full sync in progress', r.syncing ? 'yes' : 'no'],
+      ['Replication offset', r.offset],
+      ['Replicated writes/sec', fmt(latest('replicated_per_sec'), '')],
+      ['Offset last moved', r.still_seconds >= r.window_seconds && r.window_seconds
+        ? `not in the last ${fmt(r.window_seconds, 's')}` : r.still_seconds ? `${fmt(r.still_seconds, 's')} ago` : 'in the last poll'],
+      ['Reconnects (partial / attempted)', `${r.psync_successes} / ${r.psync_attempts}`],
+    ]);
+    const warnings = [];
+    if (r.link === 'up' && r.still_seconds >= STALL_SECONDS)
+      warnings.push(`Offset has not moved for ${fmt(r.still_seconds, 's')}. If ${r.upstream} is taking writes, replication has stalled.`);
+    if (r.link !== 'up')
+      warnings.push(`Link to ${r.upstream} is ${r.link}.`);
+    if (r.resync_seconds_ago !== null)
+      warnings.push(`Offset went backwards ${fmt(r.resync_seconds_ago, 's')} ago: the replica reconnected and probably did a full resync.`);
+    if (r.psync_attempts > r.psync_successes)
+      warnings.push(`${r.psync_attempts - r.psync_successes} of ${r.psync_attempts} reconnects fell back to a full sync.`);
+    html += warnings.map(w => `<div class="repl-warn">${escHtml(w)}</div>`).join('');
+  }
+  if (r.role === 'master') {
+    html += r.replicas.length
+      ? `<table><thead><tr><th>Replica</th><th>State</th><th>Lag</th></tr></thead><tbody>${r.replicas.map(x =>
+          `<tr><td>${escHtml(x.ip)}:${x.port}</td><td>${escHtml(x.state)}</td><td>${fmt(x.lag, 's')}</td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty-state">Master with no replicas.</div>';
+  }
+  return html;
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>"""
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dragonfly Fleet Manager</title>
+<style>
+""" + PAGE_CSS + """</style>
+</head>
+<body>
+
+<h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span>
+  <span id="fleet-cpu" class="fleet-stat" title="Sum of CPU Count (Dragonfly threads) over the instances answering right now"></span></h1>
+
+<div class="layout">
+  <!-- Left panel: node management -->
+  <div class="panel">
+    <h2>Nodes</h2>
+    <div id="node-list"><div class="empty-state">No nodes yet.</div></div>
+
+    <h3>Start Local Instance</h3>
+    <div class="form-row">
+      <div class="field"><label>Port</label><input id="s-port" value="6379" style="width:80px"></div>
+      <div class="field"><label>MaxMemory</label><input id="s-mem" placeholder="e.g. 1G" style="width:80px"></div>
+      <div class="field"><label>Password</label><input id="s-pw" type="password" placeholder="none" style="width:110px"></div>
+      <div class="field fw"><label>Extra flags</label><input id="s-flags" placeholder="e.g. --proactor_threads=2"></div>
+      <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="s-cluster"> Cluster mode</label>
+      <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="s-cascade"> Cascading replication</label>
+      <button class="btn primary" onclick="startNode()">Start</button>
+    </div>
+
+    <h3>Start Podman Container</h3>
+    <div class="form-row">
+      <div class="field" style="flex:1"><label>Connection</label><input id="p-conn" placeholder="default connection"></div>
+      <div class="field" style="flex:1"><label>Container name</label><input id="p-name" placeholder="e.g. df-6379"></div>
+    </div>
+    <div class="form-row" style="margin-top:8px">
+      <div class="field" style="flex:1"><label>Host (for redis)</label><input id="p-host" value="localhost"></div>
+      <div class="field"><label>Port</label><input id="p-port" value="6379" style="width:70px"></div>
+      <div class="field"><label>MaxMem (GB)</label><input id="p-mem" value="1" style="width:70px"></div>
+    </div>
+    <div class="form-row" style="margin-top:8px">
+      <div class="field"><label>Threads</label><input id="p-threads" value="2" title="--proactor_threads; each thread needs 256MB of MaxMem" style="width:60px"></div>
+      <div class="field"><label>Password</label><input id="p-pw" type="password" placeholder="none" style="width:110px"></div>
+      <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="p-cluster"> Cluster mode</label>
+      <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="p-cascade"> Cascading replication</label>
+      <button class="btn primary" onclick="startPodman()">Run</button>
+    </div>
+
+    <h3>Install on Remote VM (ssh)</h3>
+    <div class="form-row">
+      <div class="field" style="flex:1"><label>SSH target (user@host or alias)</label><input id="r-target" placeholder="e.g. ubuntu@10.0.0.5"></div>
+      <div class="field" style="flex:1"><label>Cluster address</label><input id="r-host" placeholder="default: ssh host"></div>
+    </div>
+    <div class="form-row" style="margin-top:8px">
+      <div class="field" style="flex:1"><label>SSH private key (path on this machine)</label><input id="r-key" placeholder="default: ssh config/agent, e.g. ~/.ssh/aws_key.pem"></div>
+    </div>
+    <div class="form-row" style="margin-top:8px">
+      <div class="field"><label>Port</label><input id="r-port" value="6379" style="width:70px"></div>
+      <div class="field"><label>Version</label><input id="r-ver" placeholder="latest" style="width:80px"></div>
+      <div class="field"><label>MaxMemory</label><input id="r-mem" placeholder="e.g. 4G" style="width:80px"></div>
+      <div class="field"><label>Password</label><input id="r-pw" type="password" placeholder="none" style="width:110px"></div>
+    </div>
+    <div class="form-row" style="margin-top:8px">
+      <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="r-cluster"> Cluster mode</label>
+      <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="r-cascade"> Cascading replication</label>
+    </div>
+    <div class="form-row" style="margin-top:8px">
+      <div class="field" style="flex:1"><label>Extra flags</label><input id="r-flags" placeholder="e.g. --proactor_threads=2"></div>
+      <button class="btn primary" onclick="installRemote()">Install</button>
+    </div>
+
+    <h3>Add Existing Node</h3>
+    <div class="form-row">
+      <div class="field" style="flex:1"><label>Host</label><input id="a-host" value="localhost"></div>
+      <div class="field"><label>Port</label><input id="a-port" value="6379" style="width:80px"></div>
+    </div>
+    <div class="form-row" style="margin-top:8px">
+      <div class="field"><label>Password</label><input id="a-pw" type="password" placeholder="none" style="width:90px"></div>
+      <button class="btn" title="Adds the node, or updates the password of one already listed" onclick="addNode()">Add</button>
+    </div>
+  </div>
+
+  <!-- Right: topology + actions + log -->
+  <div class="main">
+    <div class="section">
+      <h2>Cluster Topology &nbsp;<span id="topo-status" style="font-size:11px;color:#484f58;text-transform:none;letter-spacing:0"></span></h2>
+      <table>
+        <thead><tr><th>Host</th><th>Port</th><th>Role</th><th>Slot Ranges</th></tr></thead>
+        <tbody id="topo-body"><tr><td colspan="4" style="color:#484f58">No topology data.</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <h2>Instance Metrics &nbsp;<span id="warn-count" class="warn-count"></span></h2>
+      <details>
+        <summary>Warning thresholds</summary>
+        <div class="inner">
+          <div id="threshold-form" class="threshold-grid"></div>
+          <div style="margin-top:12px"><button class="btn primary" onclick="saveThresholds()">Save thresholds</button>
+            <span style="font-size:11px;color:#8b949e;margin-left:8px">Leave a field blank to turn that warning off.</span></div>
+        </div>
+      </details>
+      <div id="metric-cards" class="metric-cards"><div class="empty-state">No metrics yet.</div></div>
+    </div>
+
+    <div class="section">
+      <h2>Replication</h2>
+
+      <details>
+        <summary>Replicate — make a node a replica of another (master or, with cascading, a replica)</summary>
+        <div class="inner">
+          <div class="form-row">
+            <div class="field"><label>Replica</label><select id="rp-replica" class="node-select"></select></div>
+            <div class="field"><label>Replicate from</label><select id="rp-upstream" class="node-select"></select></div>
+            <div class="field" style="flex:1"><label>Upstream address as the replica sees it</label><input id="rp-addr" placeholder="default: its address in the node list"></div>
+            <button class="btn primary" onclick="replicate()">Replicate</button>
+          </div>
+          <div style="margin-top:8px;font-size:11px;color:#8b949e">The replica discards its data and copies the upstream's. To replicate from a replica, that replica must have been started with cascading replication.</div>
+        </div>
+      </details>
+
+      <details>
+        <summary>Promote — stop replicating and become a master</summary>
+        <div class="inner">
+          <div class="form-row">
+            <div class="field"><label>Node</label><select id="pr-node" class="node-select"></select></div>
+            <button class="btn primary" onclick="promote()">Promote</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="section">
+      <h2>Cluster Actions</h2>
+
+      <details>
+        <summary>Init Cluster — configure first node as single-node cluster</summary>
+        <div class="inner">
+          <div class="form-row">
+            <div class="field" style="flex:1"><label>Host</label><input id="ci-host" value="localhost"></div>
+            <div class="field"><label>Port</label><input id="ci-port" value="6379" style="width:80px"></div>
+            <button class="btn primary" onclick="clusterAction('init')">Init</button>
+          </div>
+        </div>
+      </details>
+
+      <details>
+        <summary>Attach Node — add a new node to the cluster</summary>
+        <div class="inner">
+          <div class="form-row">
+            <div class="field" style="flex:1"><label>Target host (existing cluster node)</label><input id="at-th" value="localhost"></div>
+            <div class="field"><label>Port</label><input id="at-tp" value="6379" style="width:80px"></div>
+          </div>
+          <div class="form-row" style="margin-top:8px">
+            <div class="field" style="flex:1"><label>New node host</label><input id="at-ah" value="localhost"></div>
+            <div class="field"><label>Port</label><input id="at-ap" value="6380" style="width:80px"></div>
+            <button class="btn primary" onclick="clusterAction('attach')">Attach</button>
+          </div>
+        </div>
+      </details>
+
+      <details>
+        <summary>Move Slots — reassign a slot range to a different node</summary>
+        <div class="inner">
+          <div class="form-row">
+            <div class="field" style="flex:1"><label>Destination host</label><input id="mv-th" value="localhost"></div>
+            <div class="field"><label>Port</label><input id="mv-tp" value="6380" style="width:80px"></div>
+            <div class="field"><label>Slot start</label><input id="mv-ss" value="0" style="width:70px"></div>
+            <div class="field"><label>Slot end</label><input id="mv-se" value="2730" style="width:70px"></div>
+            <button class="btn primary" onclick="clusterAction('move')">Move</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="section" style="flex:1">
+      <h2>Output Log</h2>
+      <div id="log">Ready.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+""" + PAGE_JS + """
+function log(msg, ok) {
+  const el = $('log');
+  const cls = ok === true ? 'log-ok' : ok === false ? 'log-err' : '';
+  const ts = new Date().toLocaleTimeString();
+  el.innerHTML += `<span class="${cls}">[${ts}] ${escHtml(msg)}</span>\n`;
+  el.scrollTop = el.scrollHeight;
+}
+
+async function refreshNodes() {
+  const data = await api('GET', '/api/nodes');
+  const el = $('node-list');
+  if (!data.length) { el.innerHTML = '<div class="empty-state">No nodes yet.</div>'; return; }
+  el.innerHTML = data.map(n => {
+    const label = `${n.host}:${n.port}`;
+    const args = `'${escHtml(n.host)}',${n.port}`;
+    const forgetBtn = `<button class="btn" title="Remove from this list; the node itself is not touched" onclick="forgetNode(${args})">Forget</button>`;
+    let badge = '';
+    let stopBtn = '';
+    if (n.runtime === 'podman') {
+      badge = ` <span class="badge container" title="podman: ${escHtml(n.podman_connection || 'default connection')}">${escHtml(n.container_name)}</span>`;
+      stopBtn = `<button class="btn danger" onclick="stopNode(${args})">Stop</button>`;
+    } else if (n.runtime === 'ssh') {
+      badge = ` <span class="badge ssh" title="ssh: ${escHtml(n.ssh_target)}">${escHtml(n.version)}</span>`;
+      const uninstallBtn = `<button class="btn danger" title="Stop the service and delete it and its data from the VM" onclick="uninstallSsh(${args})">Uninstall</button>`;
+      stopBtn = n.alive
+        ? `<button class="btn danger" onclick="stopNode(${args})">Stop</button> ${uninstallBtn}`
+        : `<button class="btn" onclick="startSsh(${args})">Start</button> ${uninstallBtn} ${forgetBtn}`;
+    } else if (n.managed) {
+      badge = ` <span class="badge">pid ${n.pid}</span>`;
+      stopBtn = `<button class="btn danger" onclick="stopNode(${args})">Stop</button>`;
+    } else {
+      stopBtn = forgetBtn;
+    }
+    const r = n.replication;
+    if (r && r.role === 'replica') {
+      badge += ` <span class="badge repl" title="link ${escHtml(r.link)}">replica of ${escHtml(r.upstream)}</span>`;
+    } else if (r && r.replicas.length) {
+      badge += ` <span class="badge repl">master · ${r.replicas.length} replica${r.replicas.length > 1 ? 's' : ''}</span>`;
+    }
+    return `<div class="node-row">
+      <div class="dot ${n.alive ? 'up' : 'down'}"></div>
+      <span class="node-label" style="cursor:pointer" onclick="toggleInfo('${n.host}',${n.port})">${label}</span>
+      ${badge}
+      ${stopBtn}
+    </div>
+    <div id="info-${n.host}-${n.port}" class="node-info-popup"></div>`;
+  }).join('');
+  fillNodeSelects(data);
+}
+
+function fillNodeSelects(data) {
+  const options = data.map(n => `${n.host}:${n.port}`).map(a => `<option>${escHtml(a)}</option>`).join('');
+  document.querySelectorAll('.node-select').forEach(s => {
+    if (s.dataset.options === options) return;  // rebuilding would close an open dropdown
+    const kept = s.value;
+    s.innerHTML = s.dataset.options = options;
+    if (kept) s.value = kept;
+  });
+}
+
+function splitAddr(a) {
+  const i = a.lastIndexOf(':');
+  return [a.slice(0, i), parseInt(a.slice(i + 1))];
+}
+
+async function replicate() {
+  const [host, port] = splitAddr($('rp-replica').value);
+  const [upstream_host, upstream_port] = splitAddr($('rp-upstream').value);
+  const upstream_address = $('rp-addr').value.trim();
+  if (!confirm(`Make ${host}:${port} a replica of ${upstream_host}:${upstream_port}? Its current data will be replaced.`)) return;
+  log(`Replicating ${host}:${port} from ${upstream_address || upstream_host + ':' + upstream_port}…`);
+  const d = await api('POST', '/api/replication/start', { host, port, upstream_host, upstream_port, upstream_address });
+  log(d.ok ? `${host}:${port} is now replicating.` : `Failed: ${d.error}`, d.ok);
+  refreshNodes();
+}
+
+async function promote() {
+  const [host, port] = splitAddr($('pr-node').value);
+  log(`Promoting ${host}:${port} to master…`);
+  const d = await api('POST', '/api/replication/promote', { host, port });
+  log(d.ok ? `${host}:${port} is now a master.` : `Failed: ${d.error}`, d.ok);
+  refreshNodes();
+}
+
+async function toggleInfo(host, port) {
+  const el = $(`info-${host}-${port}`);
+  if (el.style.display === 'block') { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.textContent = 'Loading…';
+  const d = await api('GET', `/api/nodes/${host}/${port}/info`);
+  if (d.error) { el.textContent = `Error: ${d.error}`; return; }
+  el.textContent = Object.entries(d).map(([k,v]) => `${k}: ${v}`).join('  |  ');
+}
+
+async function refreshTopology() {
+  const { source, nodes: data } = await api('GET', '/api/topology');
+  const tbody = $('topo-body');
+  const status = $('topo-status');
+  if (!data.length) {
+    tbody.innerHTML = '<tr><td colspan="4" style="color:#484f58">No cluster topology available.</td></tr>';
+    status.textContent = '';
+    return;
+  }
+  status.textContent = `${data.length} node(s), as reported by ${source}`;
+  tbody.innerHTML = data.map(n =>
+    `<tr><td>${escHtml(n.host)}</td><td>${n.port}</td><td>${escHtml(n.role)}</td><td>${escHtml(n.slots)}</td></tr>`
+  ).join('');
+}
+
+let thresholdFormBuilt = false;
+
+function buildThresholdForm(metrics) {
+  $('threshold-form').innerHTML = metrics.filter(m => m.warn_when).map(m => `<div class="field">
+    <label>${escHtml(m.label)}: warn if ${m.warn_when}${m.unit ? ' (' + m.unit + ')' : ''}</label>
+    <input data-name="${m.name}" value="${m.threshold ?? ''}" placeholder="off">
+  </div>`).join('');
+  thresholdFormBuilt = true;
+}
+
+async function saveThresholds() {
+  const body = {};
+  document.querySelectorAll('#threshold-form input').forEach(i => { body[i.dataset.name] = i.value.trim(); });
+  const d = await api('POST', '/api/thresholds', body);
+  log(d.ok ? 'Thresholds saved.' : `Failed: ${d.error}`, d.ok);
+  refreshMetrics();
+}
+
+async function refreshMetrics() {
+  const d = await api('GET', '/api/metrics');
+  if (!thresholdFormBuilt) buildThresholdForm(d.metrics);
+  const count = d.nodes.reduce((sum, n) => sum + n.warnings.length, 0);
+  $('warn-count').textContent = count ? `${count} warning${count > 1 ? 's' : ''}` : '';
+  const cpus = d.nodes.map(n => n.alive ? n.series.cpu_count.at(-1) : null).filter(v => v != null);
+  $('fleet-cpu').innerHTML = `FLEET CPU TOTAL<b>${cpus.reduce((a, b) => a + b, 0)}</b>
+    <span style="color:#8b949e;letter-spacing:0"> across ${cpus.length} of ${d.nodes.length} instance${d.nodes.length === 1 ? '' : 's'}</span>`;
+  const el = $('metric-cards');
+  if (!d.nodes.length) { el.innerHTML = '<div class="empty-state">No nodes yet.</div>'; return; }
+  el.innerHTML = d.nodes.map(n => {
+    const detail = `/node/${encodeURIComponent(n.host)}/${n.port}`;
+    return `<div class="metric-card clickable ${n.alive ? '' : 'down'} ${n.warnings.length ? 'warn' : ''}"
+        title="Open all metrics for this node in a new tab" onclick="window.open('${detail}', '_blank')">
+      <div class="metric-card-head"><div class="dot ${n.alive ? 'up' : 'down'}"></div>${escHtml(n.host)}:${n.port}${n.alive ? '' : ' <span class="badge">down</span>'}</div>
+      <div class="tiles">${tiles(d.metrics, n)}</div>
+    </div>`;
+  }).join('');
+}
+
+async function startNode() {
+  const port = parseInt($('s-port').value);
+  const maxmemory = $('s-mem').value.trim();
+  const flags = $('s-flags').value.trim();
+  const cluster_mode = $('s-cluster').checked;
+  const cascading = $('s-cascade').checked;
+  const password = $('s-pw').value;
+  log(`Starting dragonfly on port ${port}${cluster_mode ? ' in cluster mode' : ''}…`);
+  const d = await api('POST', '/api/nodes/start', { port, maxmemory, flags, cluster_mode, cascading, password });
+  if (d.ok) {
+    log(`Started pid ${d.pid}: ${d.cmd}`, true);
+    refreshNodes();
+  } else {
+    log(`Failed: ${d.error}`, false);
+  }
+}
+
+async function addNode() {
+  const host = $('a-host').value.trim();
+  const port = parseInt($('a-port').value);
+  const d = await api('POST', '/api/nodes/add', { host, port, password: $('a-pw').value });
+  if (!d.ok) log(`Failed: ${d.error}`, false);
+  refreshNodes();
+}
+
+async function stopNode(host, port) {
+  log(`Stopping ${host}:${port}…`);
+  const d = await api('POST', '/api/nodes/stop', { host, port });
+  if (d.output) log(d.output, d.ok);
+  log(d.ok ? `Stopped ${host}:${port}` : `Error: ${d.error}`, d.ok);
+  refreshNodes();
+}
+
+async function installRemote() {
+  const body = {
+    ssh_target: $('r-target').value.trim(), host: $('r-host').value.trim(), ssh_key: $('r-key').value.trim(),
+    port: parseInt($('r-port').value), version: $('r-ver').value.trim(),
+    maxmemory: $('r-mem').value.trim(), flags: $('r-flags').value.trim(), cluster_mode: $('r-cluster').checked,
+    cascading: $('r-cascade').checked, password: $('r-pw').value,
+  };
+  log(`Installing dragonfly on ${body.ssh_target} port ${body.port}…`);
+  const d = await api('POST', '/api/nodes/install', body);
+  if (!d.ok) { log(`Failed: ${d.error}`, false); return; }
+  if (!await followJob(d.job)) {
+    log('Install failed; the node list was not changed. See the output above for the reason.', false);
+    return;
+  }
+  const host = body.host || body.ssh_target.split('@').pop();
+  log(`Added ${host}:${body.port} to the node list.`, true);
+  await warnIfUnreachable(host, body.port);
+}
+
+// a live connect rather than the poller's last result, which may predate the service starting
+async function warnIfUnreachable(host, port) {
+  const d = await api('GET', `/api/nodes/${encodeURIComponent(host)}/${port}/info`);
+  if (d.error)
+    log(`dragonfly-${port} is running on the VM, but ${host}:${port} is not reachable from this machine, so no metrics will show. ` +
+        `Open TCP ${port} in the VM's firewall or cloud security group (e.g. an AWS inbound rule).`, false);
+}
+
+async function startSsh(host, port) {
+  log(`Starting ${host}:${port}…`);
+  const d = await api('POST', '/api/nodes/start-ssh', { host, port });
+  if (!d.ok) { log(`Failed: ${d.error}`, false); return; }
+  if (await followJob(d.job)) await warnIfUnreachable(host, port);
+}
+
+async function followJob(id) {
+  let since = 0;
+  for (;;) {
+    const d = await api('GET', `/api/jobs/${id}?since=${since}`);
+    d.log.forEach(line => log(line));
+    since += d.log.length;
+    if (d.done) { log(d.ok ? 'Done.' : 'Failed.', d.ok); refreshNodes(); return d.ok; }
+    await new Promise(r => setTimeout(r, 1000));
+  }
+}
+
+async function forgetNode(host, port) {
+  await api('POST', '/api/nodes/forget', { host, port });
+  refreshNodes();
+}
+
+async function uninstallSsh(host, port) {
+  if (!confirm(`Uninstall dragonfly on ${host}:${port}? This stops the service and deletes its data on the VM.`)) return;
+  log(`Uninstalling ${host}:${port}…`);
+  const d = await api('POST', '/api/nodes/uninstall', { host, port });
+  if (!d.ok) { log(`Failed: ${d.error}`, false); return; }
+  await followJob(d.job);
+}
+
+async function startPodman() {
+  const connection = $('p-conn').value.trim();
+  const name = $('p-name').value.trim();
+  const host = $('p-host').value.trim();
+  const port = parseInt($('p-port').value);
+  const maxmemory_gb = parseInt($('p-mem').value) || 1;
+  log(`Launching podman container "${name}" on ${connection ? `connection "${connection}"` : 'the default connection'} port ${port}…`);
+  const d = await api('POST', '/api/nodes/start-podman', {
+    connection, name, host, port, maxmemory_gb, threads: parseInt($('p-threads').value) || 2,
+    cluster_mode: $('p-cluster').checked, cascading: $('p-cascade').checked, password: $('p-pw').value,
+  });
+  if (d.ok) {
+    log(`Container started (${d.container_id}): ${d.cmd}`, true);
+    refreshNodes();
+  } else {
+    log(`Failed: ${d.error}${d.cmd ? '\\nCmd: ' + d.cmd : ''}`, false);
+  }
+}
+
+async function clusterAction(action) {
+  let body, path;
+  if (action === 'init') {
+    body = { host: $('ci-host').value.trim(), port: parseInt($('ci-port').value) };
+    path = '/api/cluster/init';
+    log(`Initialising cluster on ${body.host}:${body.port}…`);
+  } else if (action === 'attach') {
+    body = {
+      target_host: $('at-th').value.trim(), target_port: parseInt($('at-tp').value),
+      attach_host: $('at-ah').value.trim(), attach_port: parseInt($('at-ap').value),
+    };
+    path = '/api/cluster/attach';
+    log(`Attaching ${body.attach_host}:${body.attach_port} to ${body.target_host}:${body.target_port}…`);
+  } else {
+    body = {
+      target_host: $('mv-th').value.trim(), target_port: parseInt($('mv-tp').value),
+      slot_start: parseInt($('mv-ss').value), slot_end: parseInt($('mv-se').value),
+    };
+    path = '/api/cluster/move';
+    log(`Moving slots ${body.slot_start}-${body.slot_end} to ${body.target_host}:${body.target_port}…`);
+  }
+  const d = await api('POST', path, body);
+  if (d.stdout) log(d.stdout.trim(), d.ok);
+  if (d.stderr) log(d.stderr.trim(), d.ok ? null : false);
+  if (!d.stdout && !d.stderr) log(d.ok ? 'Done.' : 'Failed (no output)', d.ok);
+  refreshTopology();
+}
+
+// Boot
+refreshNodes();
+refreshTopology();
+refreshMetrics();
+setInterval(refreshNodes, 5000);
+setInterval(refreshTopology, 5000);
+setInterval(refreshMetrics, 5000);
+</script>
+</body>
+</html>"""
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bottle_listen_port", type=int, default=8080)
+    args = parser.parse_args()
+    threading.Thread(target=poll_nodes, daemon=True).start()
+    run(app, host="localhost", port=args.bottle_listen_port, debug=True)
