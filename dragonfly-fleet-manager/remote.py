@@ -8,6 +8,16 @@ import urllib.request
 
 RELEASES_URL = "https://github.com/dragonflydb/dragonfly/releases"
 
+# Drops binaries that no unit file, ours or not, runs.
+PRUNE_BINARIES = r"""
+for b in /usr/local/bin/dragonfly /usr/local/bin/dragonfly-v*; do
+  if [ -e "$b" ] && ! grep -rqs "ExecStart=$b " /etc/systemd/system; then
+    rm -f "$b"
+    echo "removed unused $b"
+  fi
+done
+"""
+
 # Converges on every run: skips the download when the version is already installed and
 # restarts the service only when the binary or unit file changed.
 INSTALL_SCRIPT = r"""
@@ -62,7 +72,8 @@ case "$(uname -m)" in
   aarch64|arm64) arch=aarch64 ;;
   *) echo "unsupported architecture: $(uname -m)"; exit 1 ;;
 esac
-bin=/usr/local/bin/dragonfly
+# One binary per version; instances may differ
+bin=/usr/local/bin/dragonfly-$version
 changed=0
 if "$bin" --version 2>/dev/null | grep -qF -- "$version-"; then
   echo "dragonfly $version already installed"
@@ -114,10 +125,10 @@ if ! systemctl is-active --quiet "$service"; then
   exit 1
 fi
 echo "$service is running"
-""".replace("RELEASES_URL", RELEASES_URL)
+""".replace("RELEASES_URL", RELEASES_URL) + PRUNE_BINARIES
 
 
-# Removes one port's service and data. The binary and the dragonfly user go with the last service.
+# Removes one port's service and data. The dragonfly user goes with the last service.
 UNINSTALL_SCRIPT = r"""
 set -euo pipefail
 port=$1 ssd_path=${2:-}
@@ -130,11 +141,10 @@ rm -rf "/var/lib/$service"
 [ -z "$ssd_path" ] || rm -rf "$ssd_path/$service"
 echo "removed $service and its data"
 if ! ls /etc/systemd/system/dragonfly-*.service >/dev/null 2>&1; then
-  rm -f /usr/local/bin/dragonfly
   userdel dragonfly 2>/dev/null || true
-  echo "no dragonfly services left: removed the binary and the dragonfly user"
+  echo "no dragonfly services left: removed the dragonfly user"
 fi
-"""
+""" + PRUNE_BINARIES
 
 
 def latest_version():

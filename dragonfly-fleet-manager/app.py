@@ -485,6 +485,31 @@ def api_forget_node():
     return json.dumps({"ok": True})
 
 
+@app.route("/api/nodes/readdress", method="POST")
+def api_readdress_host():
+    response.content_type = "application/json"
+    data = request.json or {}
+    old, new = data.get("old_host", "").strip(), data.get("new_host", "").strip()
+    moving = [n for n in nodes if n["host"] == old]
+    if not moving or not new or new == old:
+        return json.dumps({"ok": False, "error": "pick a listed host and a different new address"})
+    clash = [f"{new}:{n['port']}" for n in moving if find_node((new, int(n["port"])))]
+    if clash:
+        return json.dumps({"ok": False, "error": f"already listed: {', '.join(clash)}"})
+    # replicas still dialing the old address
+    stranded = [{"host": new if k[0] == old else k[0], "port": k[1], "upstream_port": info["master_port"]}
+                for k, info in last_info.items() if info.get("master_host") == old]
+    for n in moving:
+        if node_key(n) in processes:
+            processes[(new, int(n["port"]))] = processes.pop(node_key(n))
+        n["host"] = new
+        user, at, target = n.get("ssh_target", "").rpartition("@")
+        if target == old:
+            n["ssh_target"] = f"{user}{at}{new}"
+    save_nodes(nodes)
+    return json.dumps({"ok": True, "moved": len(moving), "stranded": stranded})
+
+
 @app.route("/api/nodes/start", method="POST")
 def api_start_node():
     response.content_type = "application/json"
@@ -1212,6 +1237,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="field"><label>Password</label><input id="a-pw" type="password" placeholder="none" style="width:90px"></div>
       <button class="btn" title="Adds the node, or updates the password of one already listed" onclick="addNode()">Add</button>
     </div>
+
+    <h3>Change Host Address</h3>
+    <div class="form-row">
+      <div class="field" style="flex:1"><label>Old address</label><input id="ra-old" placeholder="e.g. 23.23.34.9"></div>
+      <div class="field" style="flex:1"><label>New address</label><input id="ra-new" placeholder="e.g. 54.12.0.7"></div>
+      <button class="btn" title="Moves every node on that host, including its ssh target" onclick="readdressHost()">Change</button>
+    </div>
   </div>
 
   <!-- Right: topology + actions + log -->
@@ -1390,6 +1422,22 @@ async function replicate() {
   const d = await api('POST', '/api/replication/start', { host, port, upstream_host, upstream_port, upstream_address });
   log(d.ok ? `${host}:${port} is now replicating.` : `Failed: ${d.error}`, d.ok);
   refreshNodes();
+}
+
+async function readdressHost() {
+  const old_host = $('ra-old').value.trim(), new_host = $('ra-new').value.trim();
+  const d = await api('POST', '/api/nodes/readdress', { old_host, new_host });
+  if (!d.ok) { log(`Failed: ${d.error}`, false); return; }
+  log(`Moved ${d.moved} node${d.moved === 1 ? '' : 's'} from ${old_host} to ${new_host}.`, true);
+  refreshNodes();
+  if (!d.stranded.length) return;
+  const list = d.stranded.map(r => `${r.host}:${r.port} → ${new_host}:${r.upstream_port}`).join('\\n');
+  if (!confirm(`These replicas still follow ${old_host}. Repoint them (full resync)?\\n\\n${list}`)) return;
+  for (const r of d.stranded) {
+    const res = await api('POST', '/api/replication/start',
+      { host: r.host, port: r.port, upstream_host: new_host, upstream_port: r.upstream_port });
+    log(res.ok ? `${r.host}:${r.port} now replicates from ${new_host}:${r.upstream_port}.` : `Failed: ${res.error}`, res.ok);
+  }
 }
 
 async function promote() {
