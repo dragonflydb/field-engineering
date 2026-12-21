@@ -27,6 +27,8 @@ app = Bottle()
 #   local:    a dragonfly process started by this UI (tracked in `processes`)
 #   podman:   a container, identified by container_name/podman_connection (blank = podman's default connection)
 #   ssh:      a systemd service on a remote VM, see remote.py (ssh_target, ssh_key, version, flags, cluster_mode)
+# Any node may carry threads, its proactor thread count: given at start or learned from INFO, and kept
+# so the fleet total still counts it while it is down (ssh nodes fall back to --proactor_threads in flags).
 # Any node may carry a password (sent as AUTH, and as masterauth to its replicas) and, when started by
 # this UI, cascading (lets other nodes replicate from it while it is itself a replica).
 processes = {}  # (host, port) -> {proc, pid}
@@ -191,8 +193,8 @@ METRICS = {
     "memory_pct": Metric("Memory used", "%", "above", 80,
                          lambda cur, prev, dt: 100 * cur["used_memory"] / cur["maxmemory"] if cur.get("maxmemory") else None),
     "cpu_pct": Metric("CPU Percent", "%", "above", 80, cpu_pct),
-    # thread_count is the proactor thread count, which defaults to the number of CPUs
-    "cpu_count": Metric("CPU Count", "", None, None, lambda cur, prev, dt: cur["thread_count"]),
+    # thread_count is the proactor thread count, which defaults to the number of V-CPUs
+    "cpu_count": Metric("V-CPU Count", "", None, None, lambda cur, prev, dt: cur["thread_count"]),
     "ops_per_sec": Metric("Ops/sec", "", "above", None, lambda cur, prev, dt: cur["instantaneous_ops_per_sec"]),
     "hit_ratio": Metric("Hit ratio", "%", "below", 80, hit_ratio),
     "evictions_per_sec": Metric("Evictions/sec", "", "above", 0, per_second("evicted_keys")),
@@ -296,6 +298,12 @@ def poll_nodes():
                 t0, prev = previous.get(k, (now, None))
                 history.setdefault(k, deque(maxlen=HISTORY_LEN)).append(sample(info, prev, now - t0))
             last_info = {k: info for k, info in infos.items() if info is not None}
+            learned = [n for n in nodes if node_key(n) in last_info
+                       and n.get("threads") != last_info[node_key(n)].get("thread_count")]
+            for n in learned:
+                n["threads"] = last_info[node_key(n)]["thread_count"]
+            if learned:
+                save_nodes(nodes)
             previous = {k: (now, info) for k, info in last_info.items()}
             time.sleep(POLL_SECONDS)
 
@@ -504,7 +512,7 @@ def api_start_podman():
         if result.returncode != 0:
             return json.dumps({"ok": False, "error": result.stderr.strip(), "cmd": printable(cmd)})
         container_id = result.stdout.strip()
-        entry = {"host": host, "port": port, "runtime": "podman",
+        entry = {"host": host, "port": port, "runtime": "podman", "threads": threads,
                  "container_name": name, "podman_connection": connection, **{k: v for k, v in settings.items() if v}}
         if not find_node((host, port)):
             nodes.append(entry)
@@ -755,6 +763,11 @@ def api_node_info(host, port):
         return json.dumps({"error": str(e)})
 
 
+def specified_threads(n):
+    m = re.search(r"--proactor_threads[= ](\d+)", n.get("flags", ""))
+    return n.get("threads") or (int(m.group(1)) if m else None)
+
+
 def node_metrics(n, metrics):
     samples = list(history.get(node_key(n), []))
     up = is_alive(n)
@@ -763,6 +776,7 @@ def node_metrics(n, metrics):
         "host": n["host"],
         "port": n["port"],
         "alive": up,
+        "threads": specified_threads(n),
         "series": {name: [s[name] for s in samples] for name in metrics},
         "warnings": [name for name in metrics if breached(name, latest.get(name))],
     }
@@ -1059,7 +1073,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
 
 <h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span>
-  <span id="fleet-cpu" class="fleet-stat" title="Sum of CPU Count (Dragonfly threads) over the instances answering right now"></span></h1>
+  <span id="fleet-cpu" class="fleet-stat" title="FLEET: sum of configured Dragonfly threads over all known instances, reachable or not. ACTIVE: sum of V-CPU Count over the instances answering right now"></span></h1>
 
 <div class="layout">
   <!-- Left panel: node management -->
@@ -1364,9 +1378,11 @@ async function refreshMetrics() {
   if (!thresholdFormBuilt) buildThresholdForm(d.metrics);
   const count = d.nodes.reduce((sum, n) => sum + n.warnings.length, 0);
   $('warn-count').textContent = count ? `${count} warning${count > 1 ? 's' : ''}` : '';
+  const across = vals => `<b>${vals.reduce((a, b) => a + b, 0)}</b><span style="color:#8b949e;letter-spacing:0">
+    across ${vals.length} of ${d.nodes.length} instance${d.nodes.length === 1 ? '' : 's'}</span>`;
+  const threads = d.nodes.map(n => n.threads).filter(v => v != null);
   const cpus = d.nodes.map(n => n.alive ? n.series.cpu_count.at(-1) : null).filter(v => v != null);
-  $('fleet-cpu').innerHTML = `FLEET CPU TOTAL<b>${cpus.reduce((a, b) => a + b, 0)}</b>
-    <span style="color:#8b949e;letter-spacing:0"> across ${cpus.length} of ${d.nodes.length} instance${d.nodes.length === 1 ? '' : 's'}</span>`;
+  $('fleet-cpu').innerHTML = `FLEET V-CPU TOTAL${across(threads)} &nbsp; ACTIVE FLEET V-CPU TOTAL${across(cpus)}`;
   const el = $('metric-cards');
   if (!d.nodes.length) { el.innerHTML = '<div class="empty-state">No nodes yet.</div>'; return; }
   el.innerHTML = d.nodes.map(n => {
