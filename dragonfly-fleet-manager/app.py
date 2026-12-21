@@ -23,7 +23,7 @@ import remote
 app = Bottle()
 
 # Nodes in nodes.json are keyed by (host, port) and carry a runtime:
-#   external: registered by hand, not started by this UI
+#   external: registered by hand or discovered (unit), not started by this UI
 #   local:    a dragonfly process started by this UI (tracked in `processes`)
 #   podman:   a container, identified by container_name/podman_connection (blank = podman's default connection)
 #   ssh:      a systemd service on a remote VM, see remote.py (ssh_target, ssh_key, version, flags, cluster_mode,
@@ -181,11 +181,29 @@ def read_tiered_gb(data, ram_gb):
     return tiered_gb
 
 
+ABS_PATH = r"(/[\w.-]+)+"
+
+
 def read_ssd_path(data, tiered_gb):
     ssd_path = data.get("ssd_path", "").strip().rstrip("/")
-    if ssd_path and not (tiered_gb and re.fullmatch(r"(/[\w.-]+)+", ssd_path)):
+    if ssd_path and not (tiered_gb and re.fullmatch(ABS_PATH, ssd_path)):
         raise ValueError("SSD path needs SSD (GB) and an absolute path without spaces")
     return ssd_path
+
+
+def read_bgsave(data):
+    path = data.get("bgsave_path", "").strip().rstrip("/")
+    cron = " ".join(data.get("bgsave_cron", "").split())
+    if path and not re.fullmatch(ABS_PATH, path):
+        raise ValueError("BGSAVE path must be absolute, without spaces")
+    if cron and not re.fullmatch(r"[\w*/,?-]+( [\w*/,?-]+){4,6}", cron):
+        raise ValueError("BGSAVE cron needs 5 to 7 fields, e.g. 0 * * * *")
+    return {"bgsave_path": path, "bgsave_cron": cron}
+
+
+def bgsave_flags(settings, directory):
+    return [*([f"--dir={directory}"] if directory else []),
+            *([f"--snapshot_cron={settings['bgsave_cron']}"] if settings["bgsave_cron"] else [])]
 
 
 def tiered_flags(tiered_gb, directory):
@@ -325,8 +343,8 @@ def sample(cur, prev, dt):
 def probe(key):
     try:
         conn = connect(*key, 1)
-        # default INFO omits the Tiered section
-        return {**conn.info(), **conn.info("tiered")}
+        # default INFO omits these sections
+        return {**conn.info(), **conn.info("tiered", "persistence")}
     except Exception:
         return None
 
@@ -375,6 +393,22 @@ def replication(n):
             "syncing": bool(info.get("master_sync_in_progress")), "offset": info.get("slave_repl_offset"),
             "psync_attempts": info.get("psync_attempts"), "psync_successes": info.get("psync_successes"),
             **offset_trend([s["repl_offset"] for s in history.get(node_key(n), [])])}
+
+
+def persistence(n):
+    info = last_info.get(node_key(n)) if is_alive(n) else None
+    if not info:
+        return None
+    try:
+        conn = connect(*node_key(n), 2)
+        config = {**conn.config_get("dir"), **conn.config_get("snapshot_cron")}
+    except Exception:
+        config = {}
+    return {"saved_file": info.get("last_saved_file") or "", "last_save": info.get("last_success_save"),
+            "duration": info.get("last_success_save_duration_sec"), "status": info.get("rdb_last_bgsave_status"),
+            "error": info.get("last_error") or "", "changes": info.get("rdb_changes_since_last_success_save"),
+            "saving": bool(info.get("saving")), "percent": info.get("current_snapshot_perc"),
+            "dir": config.get("dir"), "cron": config.get("snapshot_cron")}
 
 
 def offset_trend(offsets):
@@ -447,6 +481,7 @@ def api_get_nodes():
             "podman_connection": n.get("podman_connection"),
             "ssh_target": n.get("ssh_target"),
             "version": n.get("version"),
+            "unit": n.get("unit"),
             "replication": replication(n),
         })
     return json.dumps(result)
@@ -466,12 +501,50 @@ def api_add_node():
     if not n:
         n = {"host": host, "port": port, "runtime": "external"}
         nodes.append(n)
+    if data.get("unit"):
+        n["unit"] = data["unit"]
     if password:
         n["password"] = password
     else:
         n.pop("password", None)
     save_nodes(nodes)
     return json.dumps({"ok": True})
+
+
+@app.route("/api/nodes/bgsave", method="POST")
+def api_bgsave():
+    response.content_type = "application/json"
+    data = request.json or {}
+    n = find_node((data.get("host", "").strip(), int(data.get("port", 0))))
+    if not n:
+        return json.dumps({"ok": False, "error": "not in the node list"})
+    try:
+        connect(*node_key(n), 60).bgsave()
+        return json.dumps({"ok": True})
+    except Exception as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+
+@app.route("/api/hosts/discover", method="POST")
+def api_discover():
+    response.content_type = "application/json"
+    host = (request.json or {}).get("host", "").strip()
+    via = next((n for n in nodes if n["host"] == host and n["runtime"] == "ssh"), None)
+    if not via:
+        return json.dumps({"ok": False, "error": f"no ssh node on {host or 'that host'} to connect through"})
+    try:
+        r = subprocess.run(remote.script_command(via), input=remote.DISCOVER_SCRIPT,
+                           capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return json.dumps({"ok": False, "error": "ssh timed out after 30s"})
+    if r.returncode != 0:
+        return json.dumps({"ok": False, "error": (r.stderr or r.stdout).strip()})
+    found = []
+    for line in r.stdout.splitlines():
+        port, unit, auth = line.split()
+        found.append({"port": int(port), "unit": unit, "auth": auth == "yes",
+                      "listed": find_node((host, int(port))) is not None})
+    return json.dumps({"ok": True, "found": found})
 
 
 @app.route("/api/nodes/forget", method="POST")
@@ -519,7 +592,7 @@ def api_start_node():
     extra = data.get("flags", "").strip()
     try:
         settings = dict(cluster_mode=bool(data.get("cluster_mode")), cascading=bool(data.get("cascading")),
-                        password=read_password(data))
+                        password=read_password(data), **read_bgsave(data))
     except ValueError as e:
         return json.dumps({"ok": False, "error": str(e)})
 
@@ -527,7 +600,8 @@ def api_start_node():
     if key in processes:
         return json.dumps({"ok": False, "error": f"Port {port} is already managed"})
 
-    cmd = ["dragonfly", f"--port={port}", "--bind=0.0.0.0", *dragonfly_flags(settings)]
+    cmd = ["dragonfly", f"--port={port}", "--bind=0.0.0.0", *dragonfly_flags(settings),
+           *bgsave_flags(settings, settings["bgsave_path"])]
     if maxmemory:
         cmd.append(f"--maxmemory={maxmemory}")
     if extra:
@@ -560,7 +634,8 @@ def api_start_podman():
     host = data.get("host", "localhost").strip()
     try:
         settings = dict(cluster_mode=bool(data.get("cluster_mode")), cascading=bool(data.get("cascading")),
-                        password=read_password(data), tiered_gb=read_tiered_gb(data, maxmemory_gb))
+                        password=read_password(data), tiered_gb=read_tiered_gb(data, maxmemory_gb),
+                        **read_bgsave(data))
     except ValueError as e:
         return json.dumps({"ok": False, "error": str(e)})
 
@@ -576,6 +651,7 @@ def api_start_podman():
         # tiering needs io_uring, blocked by seccomp and SELinux
         *(["-v", "/data", "--security-opt", "label=disable", "--security-opt", "seccomp=unconfined"]
           if settings["tiered_gb"] else []),
+        *(["-v", f"{settings['bgsave_path']}:/snapshots"] if settings["bgsave_path"] else []),
         "-p", f"{port}:{port}",
         "--ulimit", "memlock=-1",
         DRAGONFLY_IMAGE,
@@ -584,6 +660,7 @@ def api_start_podman():
         "--maxmemory", f"{maxmemory_gb}gb",
         f"--proactor_threads={threads}",
         *tiered_flags(settings["tiered_gb"], "/data"),
+        *bgsave_flags(settings, "/snapshots" if settings["bgsave_path"] else None),
         *dragonfly_flags(settings),
     ]
 
@@ -627,11 +704,14 @@ def api_install_node():
     try:
         tiered_gb = read_tiered_gb(data, gib(maxmemory))
         ssd_path = read_ssd_path(data, tiered_gb)
+        bgsave = read_bgsave(data)
     except ValueError as e:
         return json.dumps({"ok": False, "error": str(e)})
     # matches the service directories in remote.INSTALL_SCRIPT
     flags = " ".join(filter(None, [f"--maxmemory={maxmemory}" if maxmemory else "",
                                    *tiered_flags(tiered_gb, f"{ssd_path or '/var/lib'}/dragonfly-{port}"),
+                                   # quoted for systemd: cron has spaces
+                                   *(f'"{f}"' for f in bgsave_flags(bgsave, None)),
                                    data.get("flags", "").strip()]))
 
     n = find_node((host, port))
@@ -648,7 +728,7 @@ def api_install_node():
         return json.dumps({"ok": False, "error": str(e)})
     settings = dict(runtime="ssh", ssh_target=target, ssh_key=ssh_key, version=version, flags=flags,
                     cluster_mode=bool(data.get("cluster_mode")), cascading=bool(data.get("cascading")),
-                    password=password, tiered_gb=tiered_gb, ssd_path=ssd_path)
+                    password=password, tiered_gb=tiered_gb, ssd_path=ssd_path, **bgsave)
 
     # only list the node once the install succeeds, so a failed install leaves nothing behind
     def register():
@@ -892,7 +972,7 @@ def api_node_metrics(host, port):
     if not n:
         return json.dumps({"error": f"{host}:{port} is not in the node list"})
     return json.dumps({"metrics": metric_defs(ALL_METRICS), "node": node_metrics(n, ALL_METRICS),
-                       "replication": replication(n)})
+                       "replication": replication(n), "persistence": persistence(n)})
 
 
 @app.route("/node/<host>/<port:int>")
@@ -1091,6 +1171,10 @@ NODE_HTML = """<!DOCTYPE html>
   <h2>Replication</h2>
   <div id="replication"><div class="empty-state">Loading…</div></div>
 </div>
+<div class="section">
+  <h2>Persistence</h2>
+  <div id="persistence"><div class="empty-state">Loading…</div></div>
+</div>
 <script>
 """ + PAGE_JS + """
 const [, , host, port] = location.pathname.split('/').map(decodeURIComponent);
@@ -1100,10 +1184,30 @@ document.title = `${host}:${port} · Dragonfly`;
 async function refresh() {
   const d = await api('GET', `/api/nodes/${encodeURIComponent(host)}/${port}/metrics`);
   if (d.error) { $('tiles').innerHTML = `<div class="empty-state">${escHtml(d.error)}</div>`; return; }
-  $('node-status').textContent = d.node.alive ? 'last 5 minutes, refreshed every 5s' : 'node is down';
+  $('node-status').textContent = d.node.alive ? 'last 5 minutes, refreshed every 5s' : 'node is down or unreachable';
   $('tiles').innerHTML = tiles(d.metrics, d.node);
   series = d.node.series;
   $('replication').innerHTML = replicationHtml(d.replication);
+  $('persistence').innerHTML = persistenceHtml(d.persistence);
+}
+
+function persistenceHtml(p) {
+  if (!p) return '<div class="empty-state">No persistence data: the node is down or has not been polled yet.</div>';
+  // without a saved file, last_save is the start time
+  const ago = Math.max(0, Date.now() / 1000 - p.last_save);
+  const rows = [
+    ['Last backup', p.saved_file ? `${fmt(ago, 's')} ago (${new Date(p.last_save * 1000).toLocaleString()})` : 'none since this start'],
+    ['Last backup file', p.saved_file || '–'],
+    ['Last backup took', p.saved_file ? fmt(p.duration, 's') : '–'],
+    ['Changes since last backup', p.changes],
+    ['Backup in progress', p.saving ? `yes, ${p.percent}%` : 'no'],
+    ['Last BGSAVE status', p.status],
+    ['Schedule (snapshot_cron)', p.cron || 'none'],
+    ['Directory', p.dir || '(working directory)'],
+  ];
+  return `<table><tbody>${rows.map(([k, v]) =>
+    `<tr><td style="color:#8b949e;width:220px">${k}</td><td>${escHtml(v)}</td></tr>`).join('')}</tbody></table>`
+    + (p.error ? `<div class="repl-warn">Last error: ${escHtml(p.error)}</div>` : '');
 }
 
 const STALL_SECONDS = 60;
@@ -1178,6 +1282,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="field"><label>Port</label><input id="s-port" value="6379" style="width:80px"></div>
       <div class="field"><label>MaxMemory</label><input id="s-mem" placeholder="e.g. 1G" style="width:80px"></div>
       <div class="field"><label>Password</label><input id="s-pw" type="password" placeholder="none" style="width:110px"></div>
+      <div class="field"><label>BGSAVE path</label><input id="s-bgpath" placeholder="default" title="Snapshot directory on this machine" style="width:120px"></div>
+      <div class="field"><label>BGSAVE cron</label><input id="s-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
       <div class="field fw"><label>Extra flags</label><input id="s-flags" placeholder="e.g. --proactor_threads=2"></div>
       <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="s-cluster"> Cluster mode</label>
       <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="s-cascade"> Cascading replication</label>
@@ -1198,6 +1304,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="form-row" style="margin-top:8px">
       <div class="field"><label>Threads</label><input id="p-threads" value="2" title="--proactor_threads; each thread needs 256MB of MaxMem" style="width:60px"></div>
       <div class="field"><label>Password</label><input id="p-pw" type="password" placeholder="none" style="width:110px"></div>
+      <div class="field"><label>BGSAVE path</label><input id="p-bgpath" placeholder="default" title="Snapshot directory on the podman host, mounted at /snapshots" style="width:120px"></div>
+      <div class="field"><label>BGSAVE cron</label><input id="p-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
       <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="p-cluster"> Cluster mode</label>
       <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="p-cascade"> Cascading replication</label>
       <button class="btn primary" onclick="startPodman()">Run</button>
@@ -1220,6 +1328,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
     <div class="form-row" style="margin-top:8px">
       <div class="field"><label>SSD path</label><input id="r-ssd-path" placeholder="/var/lib" title="Mount point of a dedicated SSD/NVMe; install refuses if not mounted" style="width:120px"></div>
+      <div class="field"><label>BGSAVE path</label><input id="r-bgpath" placeholder="default" title="Snapshot directory on the VM; backups go in a dragonfly-PORT subdirectory" style="width:120px"></div>
+      <div class="field"><label>BGSAVE cron</label><input id="r-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
       <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="r-cluster"> Cluster mode</label>
       <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="r-cascade"> Cascading replication</label>
     </div>
@@ -1227,6 +1337,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="field" style="flex:1"><label>Extra flags</label><input id="r-flags" placeholder="e.g. --proactor_threads=2"></div>
       <button class="btn primary" onclick="installRemote()">Install</button>
     </div>
+
+    <datalist id="cron-presets">
+      <option value="*/15 * * * *">every 15 minutes</option>
+      <option value="0 * * * *">hourly</option>
+      <option value="0 */6 * * *">every 6 hours</option>
+      <option value="0 2 * * *">daily at 02:00</option>
+    </datalist>
 
     <h3>Add Existing Node</h3>
     <div class="form-row">
@@ -1236,6 +1353,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="form-row" style="margin-top:8px">
       <div class="field"><label>Password</label><input id="a-pw" type="password" placeholder="none" style="width:90px"></div>
       <button class="btn" title="Adds the node, or updates the password of one already listed" onclick="addNode()">Add</button>
+    </div>
+    <div class="form-row" style="margin-top:8px">
+      <div class="field" style="flex:1"><label>Discover on VM</label><input id="d-host" placeholder="host of an ssh node"></div>
+      <button class="btn" title="Find Dragonfly processes this app did not install, to monitor" onclick="discoverHost()">Discover</button>
     </div>
 
     <h3>Change Host Address</h3>
@@ -1364,6 +1485,7 @@ async function refreshNodes() {
     const label = `${n.host}:${n.port}`;
     const args = `'${escHtml(n.host)}',${n.port}`;
     const forgetBtn = `<button class="btn" title="Remove from this list; the node itself is not touched" onclick="forgetNode(${args})">Forget</button>`;
+    const bgsaveBtn = n.alive ? `<button class="btn" title="Save a snapshot now (BGSAVE)" onclick="bgsaveNode(${args})">BGSAVE</button>` : '';
     let badge = '';
     let stopBtn = '';
     if (n.runtime === 'podman') {
@@ -1379,6 +1501,7 @@ async function refreshNodes() {
       badge = ` <span class="badge">pid ${n.pid}</span>`;
       stopBtn = `<button class="btn danger" onclick="stopNode(${args})">Stop</button>`;
     } else {
+      if (n.unit) badge = ` <span class="badge" title="Found on the VM; not installed by this app">${escHtml(n.unit)}</span>`;
       stopBtn = forgetBtn;
     }
     const r = n.replication;
@@ -1391,6 +1514,7 @@ async function refreshNodes() {
       <div class="dot ${n.alive ? 'up' : 'down'}"></div>
       <span class="node-label" style="cursor:pointer" onclick="toggleInfo('${n.host}',${n.port})">${label}</span>
       ${badge}
+      ${bgsaveBtn}
       ${stopBtn}
     </div>
     <div id="info-${n.host}-${n.port}" class="node-info-popup"></div>`;
@@ -1421,6 +1545,30 @@ async function replicate() {
   log(`Replicating ${host}:${port} from ${upstream_address || upstream_host + ':' + upstream_port}…`);
   const d = await api('POST', '/api/replication/start', { host, port, upstream_host, upstream_port, upstream_address });
   log(d.ok ? `${host}:${port} is now replicating.` : `Failed: ${d.error}`, d.ok);
+  refreshNodes();
+}
+
+async function bgsaveNode(host, port) {
+  log(`BGSAVE on ${host}:${port}…`);
+  const d = await api('POST', '/api/nodes/bgsave', { host, port });
+  log(d.ok ? `BGSAVE on ${host}:${port} done; see its detail page.` : `BGSAVE failed: ${d.error}`, d.ok);
+}
+
+async function discoverHost() {
+  const host = $('d-host').value.trim();
+  log(`Looking for Dragonfly processes on ${host}…`);
+  const d = await api('POST', '/api/hosts/discover', { host });
+  if (!d.ok) { log(`Failed: ${d.error}`, false); return; }
+  const fresh = d.found.filter(f => !f.listed);
+  log(`Found ${d.found.length} on ${host}, ${fresh.length} not listed.`, true);
+  if (!fresh.length) return;
+  const list = fresh.map(f => `${host}:${f.port}  ${f.unit}${f.auth ? '  (password)' : ''}`).join('\\n');
+  if (!confirm(`Add for monitoring only?\\n\\n${list}`)) return;
+  for (const f of fresh) {
+    const res = await api('POST', '/api/nodes/add', { host, port: f.port, unit: f.unit });
+    log(res.ok ? `Added ${host}:${f.port} (${f.unit}).` : `Failed: ${res.error}`, res.ok);
+    if (f.auth) log(`${host}:${f.port} needs its password: set it with Add Existing Node.`, false);
+  }
   refreshNodes();
 }
 
@@ -1507,7 +1655,7 @@ async function refreshMetrics() {
     const detail = `/node/${encodeURIComponent(n.host)}/${n.port}`;
     return `<div class="metric-card clickable ${n.alive ? '' : 'down'} ${n.warnings.length ? 'warn' : ''}"
         title="Open all metrics for this node in a new tab" onclick="window.open('${detail}', '_blank')">
-      <div class="metric-card-head"><div class="dot ${n.alive ? 'up' : 'down'}"></div>${escHtml(n.host)}:${n.port}${n.alive ? '' : ' <span class="badge">down</span>'}</div>
+      <div class="metric-card-head"><div class="dot ${n.alive ? 'up' : 'down'}"></div>${escHtml(n.host)}:${n.port}${n.alive ? '' : ' <span class="badge">down or unreachable</span>'}</div>
       <div class="tiles">${tiles(d.metrics, n)}</div>
     </div>`;
   }).join('');
@@ -1521,7 +1669,8 @@ async function startNode() {
   const cascading = $('s-cascade').checked;
   const password = $('s-pw').value;
   log(`Starting dragonfly on port ${port}${cluster_mode ? ' in cluster mode' : ''}…`);
-  const d = await api('POST', '/api/nodes/start', { port, maxmemory, flags, cluster_mode, cascading, password });
+  const d = await api('POST', '/api/nodes/start', { port, maxmemory, flags, cluster_mode, cascading, password,
+    bgsave_path: $('s-bgpath').value.trim(), bgsave_cron: $('s-bgcron').value.trim(), });
   if (d.ok) {
     log(`Started pid ${d.pid}: ${d.cmd}`, true);
     refreshNodes();
@@ -1552,7 +1701,7 @@ async function installRemote() {
     port: parseInt($('r-port').value), version: $('r-ver').value.trim(),
     maxmemory: $('r-mem').value.trim(), tiered_gb: $('r-ssd').value.trim(), ssd_path: $('r-ssd-path').value.trim(),
     flags: $('r-flags').value.trim(), cluster_mode: $('r-cluster').checked,
-    cascading: $('r-cascade').checked, password: $('r-pw').value,
+    cascading: $('r-cascade').checked, password: $('r-pw').value, bgsave_path: $('r-bgpath').value.trim(), bgsave_cron: $('r-bgcron').value.trim(),
   };
   log(`Installing dragonfly on ${body.ssh_target} port ${body.port}…`);
   const d = await api('POST', '/api/nodes/install', body);
@@ -1614,7 +1763,7 @@ async function startPodman() {
   log(`Launching podman container "${name}" on ${connection ? `connection "${connection}"` : 'the default connection'} port ${port}…`);
   const d = await api('POST', '/api/nodes/start-podman', {
     connection, name, host, port, maxmemory_gb, threads: parseInt($('p-threads').value) || 2,
-    tiered_gb: $('p-ssd').value.trim(),
+    tiered_gb: $('p-ssd').value.trim(), bgsave_path: $('p-bgpath').value.trim(), bgsave_cron: $('p-bgcron').value.trim(),
     cluster_mode: $('p-cluster').checked, cascading: $('p-cascade').checked, password: $('p-pw').value,
   });
   if (d.ok) {

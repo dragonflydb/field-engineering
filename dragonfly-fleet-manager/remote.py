@@ -22,8 +22,11 @@ done
 # restarts the service only when the binary or unit file changed.
 INSTALL_SCRIPT = r"""
 set -euo pipefail
-version=$1 port=$2 flags=$3 ssd_path=${4:-}
+version=$1 port=$2 flags=$3 ssd_path=${4:-} bgsave_path=${5:-}
 service=dragonfly-$port
+# Backups go in a per-service subdirectory
+snap_dir=${bgsave_path:+$bgsave_path/$service}
+snap_dir=${snap_dir:-/var/lib/$service}
 # Refuse before changing anything if another process (not our service) holds the port
 # (reads /proc/net/tcp directly, so it works without ss/netstat; state 0A = LISTEN)
 listening=$(awk -v p="$(printf ':%04X' "$port")" '$4 == "0A" && substr($2, length($2) - 4) == p' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
@@ -88,6 +91,7 @@ fi
 id dragonfly >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin dragonfly
 install -d -o dragonfly -g dragonfly /var/lib/$service
 [ -z "$ssd_path" ] || install -d -o dragonfly -g dragonfly "$ssd_path/$service"
+install -d -o dragonfly -g dragonfly "$snap_dir"
 # Wait for the SSD mount; refuse to start without it
 mount_unit=${ssd_path:+$'\n'RequiresMountsFor=$ssd_path}
 mount_check=${ssd_path:+$'\n'ExecStartPre=$(command -v mountpoint) -q $ssd_path}
@@ -100,7 +104,7 @@ After=network-online.target
 Wants=network-online.target$mount_unit
 
 [Service]
-ExecStart=$bin --port=$port --bind=0.0.0.0 --dir=/var/lib/$service $flags$mount_check
+ExecStart=$bin --port=$port --bind=0.0.0.0 --dir=$snap_dir $flags$mount_check
 User=dragonfly
 LimitMEMLOCK=infinity
 LimitNOFILE=65535
@@ -147,6 +151,22 @@ fi
 """ + PRUNE_BINARIES
 
 
+# Prints "port unit needs-password" per running dragonfly process.
+DISCOVER_SCRIPT = r"""
+set -uo pipefail
+for p in /proc/[0-9]*; do
+  exe=$(readlink "$p/exe" 2>/dev/null) || continue
+  case ${exe##*/} in dragonfly*) ;; *) continue ;; esac
+  args=$(tr '\0' ' ' < "$p/cmdline")
+  port=$(sed -nE 's/.*--port[= ]([0-9]+).*/\1/p' <<<"$args")
+  unit=$(sed -nE 's#.*/([^/]+\.(service|scope))$#\1#p' "$p/cgroup" | head -1)
+  auth=no
+  [[ $args == *--requirepass* ]] && auth=yes
+  echo "${port:-6379} ${unit:--} $auth"
+done
+"""
+
+
 def latest_version():
     with urllib.request.urlopen(f"{RELEASES_URL}/latest", timeout=10) as r:
         return r.geturl().rsplit("/", 1)[1]
@@ -167,7 +187,7 @@ def script_command(node, *args):
 
 def install_command(node, startup_flags):
     return script_command(node, node["version"], node["port"], " ".join([*startup_flags, node["flags"]]).strip(),
-                          node.get("ssd_path", ""))
+                          node.get("ssd_path", ""), node.get("bgsave_path", ""))
 
 
 def uninstall_command(node):
