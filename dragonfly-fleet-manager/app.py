@@ -26,9 +26,11 @@ app = Bottle()
 #   external: registered by hand, not started by this UI
 #   local:    a dragonfly process started by this UI (tracked in `processes`)
 #   podman:   a container, identified by container_name/podman_connection (blank = podman's default connection)
-#   ssh:      a systemd service on a remote VM, see remote.py (ssh_target, ssh_key, version, flags, cluster_mode)
+#   ssh:      a systemd service on a remote VM, see remote.py (ssh_target, ssh_key, version, flags, cluster_mode,
+#             ssd_path)
 # Any node may carry threads, its proactor thread count: given at start or learned from INFO, and kept
 # so the fleet total still counts it while it is down (ssh nodes fall back to --proactor_threads in flags).
+# Podman and ssh nodes may carry tiered_gb (tiered-storage SSD).
 # Any node may carry a password (sent as AUTH, and as masterauth to its replicas) and, when started by
 # this UI, cascading (lets other nodes replicate from it while it is itself a replica).
 processes = {}  # (host, port) -> {proc, pid}
@@ -101,8 +103,18 @@ def run_cluster_mgr(*args):
         return "", str(e), 1
 
 
+DRAGONFLY_IMAGE = "docker.dragonflydb.io/dragonflydb/dragonfly"
+
+
 def podman(connection, *args):
     return ["podman", *(["--connection", connection] if connection else []), *args]
+
+
+def podman_free_gb(connection):
+    # a container's / shares the disk with volumes
+    out = subprocess.run(podman(connection, "run", "--rm", "--entrypoint", "df", DRAGONFLY_IMAGE, "-Pk", "/"),
+                         capture_output=True, text=True, timeout=60, check=True).stdout
+    return int(out.split()[-3]) / 2**20
 
 
 def printable(cmd):
@@ -154,6 +166,32 @@ def read_password(data):
     return password
 
 
+SSD_PER_RAM = 8
+
+
+def gib(size):
+    m = re.fullmatch(r"([\d.]+)([KMGT]?)I?B?", size.strip().upper())
+    return float(m.group(1)) * 1024 ** ("KMGT".index(m.group(2)) - 2 if m.group(2) else -3) if m else None
+
+
+def read_tiered_gb(data, ram_gb):
+    tiered_gb = int(data.get("tiered_gb") or 0)
+    if tiered_gb and not (ram_gb and 0 < tiered_gb <= SSD_PER_RAM * ram_gb):
+        raise ValueError(f"SSD (GB) needs MaxMemory and at most {SSD_PER_RAM}x it")
+    return tiered_gb
+
+
+def read_ssd_path(data, tiered_gb):
+    ssd_path = data.get("ssd_path", "").strip().rstrip("/")
+    if ssd_path and not (tiered_gb and re.fullmatch(r"(/[\w.-]+)+", ssd_path)):
+        raise ValueError("SSD path needs SSD (GB) and an absolute path without spaces")
+    return ssd_path
+
+
+def tiered_flags(tiered_gb, directory):
+    return [f"--tiered_prefix={directory}/tier", f"--tiered_max_file_size={tiered_gb}G"] if tiered_gb else []
+
+
 def ping_node(host, port):
     try:
         return connect(host, port, 1).ping()
@@ -200,6 +238,10 @@ METRICS = {
     "evictions_per_sec": Metric("Evictions/sec", "", "above", 0, per_second("evicted_keys")),
     "connected_clients": Metric("Clients", "", "above", 1000, lambda cur, prev, dt: cur["connected_clients"]),
     "blocked_clients": Metric("Blocked clients", "", "above", 0, lambda cur, prev, dt: cur["blocked_clients"]),
+    # ssd_gb is added from nodes.json by poll_nodes()
+    "ssd_pct": Metric("SSD used", "%", "above", 80,
+                      lambda cur, prev, dt: 100 * cur["tiered_allocated_bytes"] / (cur["ssd_gb"] * 2**30)
+                      if cur.get("ssd_gb") else None),
 }
 
 
@@ -239,6 +281,12 @@ DETAIL_METRICS = {
     # a replica's offset counts the writes it has applied; masters do not report one
     "repl_offset": Metric("Replication offset", "", None, None, lambda cur, prev, dt: cur["slave_repl_offset"]),
     "replicated_per_sec": Metric("Replicated writes/sec", "", None, None, per_second("slave_repl_offset")),
+    "ssd_used": Metric("SSD used (bytes)", "B", None, None, lambda cur, prev, dt: cur["tiered_allocated_bytes"]),
+    "ssd_entries": Metric("Entries on SSD", "", None, None, lambda cur, prev, dt: cur["tiered_entries"]),
+    "ssd_writes_per_sec": Metric("SSD offloads/sec", "", None, None, per_second("tiered_total_stashes")),
+    "ssd_reads_per_sec": Metric("SSD reads/sec", "", None, None, per_second("tiered_total_fetches")),
+    "ssd_throttled": Metric("Clients throttled by SSD", "", None, None,
+                            lambda cur, prev, dt: cur["tiered_clients_throttled"]),
 }
 ALL_METRICS = {**METRICS, **DETAIL_METRICS}
 
@@ -276,7 +324,9 @@ def sample(cur, prev, dt):
 
 def probe(key):
     try:
-        return connect(*key, 1).info()
+        conn = connect(*key, 1)
+        # default INFO omits the Tiered section
+        return {**conn.info(), **conn.info("tiered")}
     except Exception:
         return None
 
@@ -295,6 +345,7 @@ def poll_nodes():
             for k, info in infos.items():
                 if info is None:
                     continue
+                info["ssd_gb"] = (find_node(k) or {}).get("tiered_gb")
                 t0, prev = previous.get(k, (now, None))
                 history.setdefault(k, deque(maxlen=HISTORY_LEN)).append(sample(info, prev, now - t0))
             last_info = {k: info for k, info in infos.items() if info is not None}
@@ -484,7 +535,7 @@ def api_start_podman():
     host = data.get("host", "localhost").strip()
     try:
         settings = dict(cluster_mode=bool(data.get("cluster_mode")), cascading=bool(data.get("cascading")),
-                        password=read_password(data))
+                        password=read_password(data), tiered_gb=read_tiered_gb(data, maxmemory_gb))
     except ValueError as e:
         return json.dumps({"ok": False, "error": str(e)})
 
@@ -497,17 +548,26 @@ def api_start_podman():
 
     cmd = [
         *podman(connection, "run", "-d", "--name", name),
+        # tiering needs io_uring, blocked by seccomp and SELinux
+        *(["-v", "/data", "--security-opt", "label=disable", "--security-opt", "seccomp=unconfined"]
+          if settings["tiered_gb"] else []),
         "-p", f"{port}:{port}",
         "--ulimit", "memlock=-1",
-        "docker.dragonflydb.io/dragonflydb/dragonfly",
+        DRAGONFLY_IMAGE,
         "--lua_allow_undeclared_auto_correct=true",
         f"--port={port}",
         "--maxmemory", f"{maxmemory_gb}gb",
         f"--proactor_threads={threads}",
+        *tiered_flags(settings["tiered_gb"], "/data"),
         *dragonfly_flags(settings),
     ]
 
     try:
+        if settings["tiered_gb"]:
+            free_gb = podman_free_gb(connection)
+            if free_gb < settings["tiered_gb"]:
+                return json.dumps({"ok": False, "error": f"only {free_gb:.0f}GB free in podman storage "
+                                                         f"for {settings['tiered_gb']}GB of SSD"})
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
             return json.dumps({"ok": False, "error": result.stderr.strip(), "cmd": printable(cmd)})
@@ -539,7 +599,14 @@ def api_install_node():
         return json.dumps({"ok": False, "error": f"ssh key file not found: {ssh_key}"})
     port = int(data.get("port", 6379))
     maxmemory = data.get("maxmemory", "").strip()
+    try:
+        tiered_gb = read_tiered_gb(data, gib(maxmemory))
+        ssd_path = read_ssd_path(data, tiered_gb)
+    except ValueError as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    # matches the service directories in remote.INSTALL_SCRIPT
     flags = " ".join(filter(None, [f"--maxmemory={maxmemory}" if maxmemory else "",
+                                   *tiered_flags(tiered_gb, f"{ssd_path or '/var/lib'}/dragonfly-{port}"),
                                    data.get("flags", "").strip()]))
 
     n = find_node((host, port))
@@ -556,7 +623,7 @@ def api_install_node():
         return json.dumps({"ok": False, "error": str(e)})
     settings = dict(runtime="ssh", ssh_target=target, ssh_key=ssh_key, version=version, flags=flags,
                     cluster_mode=bool(data.get("cluster_mode")), cascading=bool(data.get("cascading")),
-                    password=password)
+                    password=password, tiered_gb=tiered_gb, ssd_path=ssd_path)
 
     # only list the node once the install succeeds, so a failed install leaves nothing behind
     def register():
@@ -622,12 +689,12 @@ def stop_local(n):
 
 def stop_podman(n):
     out_lines = []
-    for action in ("stop", "rm"):
+    for action in (["stop"], ["rm", "-v"]):
         r = subprocess.run(
-            podman(n.get("podman_connection"), action, n["container_name"]),
+            podman(n.get("podman_connection"), *action, n["container_name"]),
             capture_output=True, text=True, timeout=30,
         )
-        out_lines.append(f"podman {action}: {(r.stdout or r.stderr).strip()}")
+        out_lines.append(f"podman {' '.join(action)}: {(r.stdout or r.stderr).strip()}")
     nodes.remove(n)
     save_nodes(nodes)
     return {"ok": True, "output": "\n".join(out_lines)}
@@ -1101,6 +1168,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="field" style="flex:1"><label>Host (for redis)</label><input id="p-host" value="localhost"></div>
       <div class="field"><label>Port</label><input id="p-port" value="6379" style="width:70px"></div>
       <div class="field"><label>MaxMem (GB)</label><input id="p-mem" value="1" style="width:70px"></div>
+      <div class="field"><label>SSD (GB)</label><input id="p-ssd" placeholder="none" title="Tiered storage, at most 8x MaxMem" style="width:70px"></div>
     </div>
     <div class="form-row" style="margin-top:8px">
       <div class="field"><label>Threads</label><input id="p-threads" value="2" title="--proactor_threads; each thread needs 256MB of MaxMem" style="width:60px"></div>
@@ -1122,9 +1190,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="field"><label>Port</label><input id="r-port" value="6379" style="width:70px"></div>
       <div class="field"><label>Version</label><input id="r-ver" placeholder="latest" style="width:80px"></div>
       <div class="field"><label>MaxMemory</label><input id="r-mem" placeholder="e.g. 4G" style="width:80px"></div>
+      <div class="field"><label>SSD (GB)</label><input id="r-ssd" placeholder="none" title="Tiered storage, at most 8x MaxMemory" style="width:70px"></div>
       <div class="field"><label>Password</label><input id="r-pw" type="password" placeholder="none" style="width:110px"></div>
     </div>
     <div class="form-row" style="margin-top:8px">
+      <div class="field"><label>SSD path</label><input id="r-ssd-path" placeholder="/var/lib" title="Mount point of a dedicated SSD/NVMe; install refuses if not mounted" style="width:120px"></div>
       <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="r-cluster"> Cluster mode</label>
       <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="r-cascade"> Cascading replication</label>
     </div>
@@ -1432,7 +1502,8 @@ async function installRemote() {
   const body = {
     ssh_target: $('r-target').value.trim(), host: $('r-host').value.trim(), ssh_key: $('r-key').value.trim(),
     port: parseInt($('r-port').value), version: $('r-ver').value.trim(),
-    maxmemory: $('r-mem').value.trim(), flags: $('r-flags').value.trim(), cluster_mode: $('r-cluster').checked,
+    maxmemory: $('r-mem').value.trim(), tiered_gb: $('r-ssd').value.trim(), ssd_path: $('r-ssd-path').value.trim(),
+    flags: $('r-flags').value.trim(), cluster_mode: $('r-cluster').checked,
     cascading: $('r-cascade').checked, password: $('r-pw').value,
   };
   log(`Installing dragonfly on ${body.ssh_target} port ${body.port}…`);
@@ -1495,6 +1566,7 @@ async function startPodman() {
   log(`Launching podman container "${name}" on ${connection ? `connection "${connection}"` : 'the default connection'} port ${port}…`);
   const d = await api('POST', '/api/nodes/start-podman', {
     connection, name, host, port, maxmemory_gb, threads: parseInt($('p-threads').value) || 2,
+    tiered_gb: $('p-ssd').value.trim(),
     cluster_mode: $('p-cluster').checked, cascading: $('p-cascade').checked, password: $('p-pw').value,
   });
   if (d.ok) {

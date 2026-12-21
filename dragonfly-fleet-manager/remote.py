@@ -12,7 +12,7 @@ RELEASES_URL = "https://github.com/dragonflydb/dragonfly/releases"
 # restarts the service only when the binary or unit file changed.
 INSTALL_SCRIPT = r"""
 set -euo pipefail
-version=$1 port=$2 flags=$3
+version=$1 port=$2 flags=$3 ssd_path=${4:-}
 service=dragonfly-$port
 # Refuse before changing anything if another process (not our service) holds the port
 # (reads /proc/net/tcp directly, so it works without ss/netstat; state 0A = LISTEN)
@@ -22,6 +22,24 @@ if [ -n "$listening" ] && ! systemctl is-active --quiet "$service"; then
   ss -ltnpH "sport = :$port" 2>/dev/null || true
   echo "nothing was changed: choose another port, or stop that process first"
   exit 1
+fi
+# An unmounted SSD path would fill the root disk
+if [ -n "$ssd_path" ] && ! mountpoint -q "$ssd_path"; then
+  echo "$ssd_path is not a mounted filesystem: mount the SSD first"
+  echo "nothing was changed"
+  exit 1
+fi
+# Tier files need room; count space they already use
+tiered=$(sed -nE 's/.*--tiered_max_file_size=([0-9]+)G.*/\1/p' <<<"$flags")
+if [ -n "$tiered" ]; then
+  dir=${ssd_path:-/var/lib}
+  free=$(df -Pk "$dir" | awk 'NR == 2 {print $4}')
+  own=$( { du -sk "$dir/$service" 2>/dev/null || echo 0; } | cut -f1)
+  if [ $((free + own)) -lt $((tiered * 1048576)) ]; then
+    echo "only $(((free + own) / 1048576))GB free on $dir for ${tiered}GB of SSD"
+    echo "nothing was changed"
+    exit 1
+  fi
 fi
 # Dragonfly needs 256MiB of maxmemory per thread (one thread per CPU unless --proactor_threads is set)
 maxmemory=$(sed -nE 's/.*--maxmemory=([^ ]+).*/\1/p' <<<"$flags")
@@ -58,16 +76,20 @@ else
 fi
 id dragonfly >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin dragonfly
 install -d -o dragonfly -g dragonfly /var/lib/$service
+[ -z "$ssd_path" ] || install -d -o dragonfly -g dragonfly "$ssd_path/$service"
+# Wait for the SSD mount; refuse to start without it
+mount_unit=${ssd_path:+$'\n'RequiresMountsFor=$ssd_path}
+mount_check=${ssd_path:+$'\n'ExecStartPre=$(command -v mountpoint) -q $ssd_path}
 unit=/etc/systemd/system/$service.service
 new=$(mktemp)
 cat > "$new" <<UNIT
 [Unit]
 Description=Dragonfly on port $port
 After=network-online.target
-Wants=network-online.target
+Wants=network-online.target$mount_unit
 
 [Service]
-ExecStart=$bin --port=$port --bind=0.0.0.0 --dir=/var/lib/$service $flags
+ExecStart=$bin --port=$port --bind=0.0.0.0 --dir=/var/lib/$service $flags$mount_check
 User=dragonfly
 LimitMEMLOCK=infinity
 LimitNOFILE=65535
@@ -98,13 +120,14 @@ echo "$service is running"
 # Removes one port's service and data. The binary and the dragonfly user go with the last service.
 UNINSTALL_SCRIPT = r"""
 set -euo pipefail
-port=$1
+port=$1 ssd_path=${2:-}
 service=dragonfly-$port
 systemctl disable --now --quiet "$service" 2>/dev/null || true
 rm -f "/etc/systemd/system/$service.service"
 systemctl daemon-reload
 systemctl reset-failed "$service" 2>/dev/null || true
 rm -rf "/var/lib/$service"
+[ -z "$ssd_path" ] || rm -rf "$ssd_path/$service"
 echo "removed $service and its data"
 if ! ls /etc/systemd/system/dragonfly-*.service >/dev/null 2>&1; then
   rm -f /usr/local/bin/dragonfly
@@ -133,11 +156,12 @@ def script_command(node, *args):
 
 
 def install_command(node, startup_flags):
-    return script_command(node, node["version"], node["port"], " ".join([*startup_flags, node["flags"]]).strip())
+    return script_command(node, node["version"], node["port"], " ".join([*startup_flags, node["flags"]]).strip(),
+                          node.get("ssd_path", ""))
 
 
 def uninstall_command(node):
-    return script_command(node, node["port"])
+    return script_command(node, node["port"], node.get("ssd_path", ""))
 
 
 def stop_command(node):
