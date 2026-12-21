@@ -167,6 +167,17 @@ done
 """
 
 
+# Keeps the newest $2 saves in $1; removes older sets.
+PRUNE_SNAPSHOTS = r"""
+cd "$1" || exit 1
+ls -t -- *-summary.dfs 2>/dev/null | tail -n +$(($2 + 1)) | while read -r summary; do
+  save=${summary%-summary.dfs}
+  rm -f -- "$save"-[0-9]*.dfs "$summary"
+  echo "removed $save"
+done
+"""
+
+
 def latest_version():
     with urllib.request.urlopen(f"{RELEASES_URL}/latest", timeout=10) as r:
         return r.geturl().rsplit("/", 1)[1]

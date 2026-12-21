@@ -38,6 +38,7 @@ jobs = {}  # id -> {log: [str], done: bool, ok: bool}, for long-running remote i
 alive = {}  # (host, port) -> bool, refreshed in the background by poll_nodes()
 last_info = {}  # (host, port) -> INFO from the latest poll, for nodes that answered
 history = {}  # (host, port) -> deque of {metric name: value}, newest last
+pruned = {}  # (host, port) -> {file, time, output or error}
 POLL_SECONDS = 5
 HISTORY_LEN = 60  # 5 minutes of samples
 
@@ -191,6 +192,9 @@ def read_ssd_path(data, tiered_gb):
     return ssd_path
 
 
+DEFAULT_KEEP = 24
+
+
 def read_bgsave(data):
     path = data.get("bgsave_path", "").strip().rstrip("/")
     cron = " ".join(data.get("bgsave_cron", "").split())
@@ -198,7 +202,10 @@ def read_bgsave(data):
         raise ValueError("BGSAVE path must be absolute, without spaces")
     if cron and not re.fullmatch(r"[\w*/,?-]+( [\w*/,?-]+){4,6}", cron):
         raise ValueError("BGSAVE cron needs 5 to 7 fields, e.g. 0 * * * *")
-    return {"bgsave_path": path, "bgsave_cron": cron}
+    keep = int(data.get("bgsave_keep") or DEFAULT_KEEP)
+    if keep < 1:
+        raise ValueError("Keep backups must be at least 1")
+    return {"bgsave_path": path, "bgsave_cron": cron, "bgsave_keep": keep}
 
 
 def bgsave_flags(settings, directory):
@@ -373,6 +380,7 @@ def poll_nodes():
                 n["threads"] = last_info[node_key(n)]["thread_count"]
             if learned:
                 save_nodes(nodes)
+            auto_prune()
             previous = {k: (now, info) for k, info in last_info.items()}
             time.sleep(POLL_SECONDS)
 
@@ -395,6 +403,42 @@ def replication(n):
             **offset_trend([s["repl_offset"] for s in history.get(node_key(n), [])])}
 
 
+def prune_snapshots(n, keep):
+    directory = connect(*node_key(n), 5).config_get("dir").get("dir") or "."
+    args = ["sh", "-s", "--", directory, str(keep)]
+    if n["runtime"] == "local":
+        cmd = args
+    elif n["runtime"] == "podman":
+        cmd = podman(n.get("podman_connection"), "exec", "-i", n["container_name"], *args)
+    elif n["runtime"] == "ssh":
+        cmd = remote.script_command(n, directory, keep)
+    else:
+        raise ValueError("pruning needs a local, podman or ssh node")
+    r = subprocess.run(cmd, input=remote.PRUNE_SNAPSHOTS, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
+    return r.stdout.strip()
+
+
+def record_prune(n, keep, saved_file=None):
+    try:
+        result = {"output": prune_snapshots(n, keep) or "nothing to remove"}
+    except Exception as e:
+        result = {"error": str(e)}
+    pruned[node_key(n)] = {"file": saved_file, "time": time.time(), **result}
+    return result
+
+
+def auto_prune():
+    # cron nodes prune after each new save
+    for n in nodes:
+        saved = last_info.get(node_key(n), {}).get("last_saved_file")
+        if n.get("bgsave_cron") and saved and pruned.get(node_key(n), {}).get("file") != saved:
+            pruned[node_key(n)] = {"file": saved}
+            threading.Thread(target=record_prune, args=(n, n.get("bgsave_keep", DEFAULT_KEEP), saved),
+                             daemon=True).start()
+
+
 def persistence(n):
     info = last_info.get(node_key(n)) if is_alive(n) else None
     if not info:
@@ -408,7 +452,8 @@ def persistence(n):
             "duration": info.get("last_success_save_duration_sec"), "status": info.get("rdb_last_bgsave_status"),
             "error": info.get("last_error") or "", "changes": info.get("rdb_changes_since_last_success_save"),
             "saving": bool(info.get("saving")), "percent": info.get("current_snapshot_perc"),
-            "dir": config.get("dir"), "cron": config.get("snapshot_cron")}
+            "dir": config.get("dir"), "cron": config.get("snapshot_cron"),
+            "keep": n.get("bgsave_keep", DEFAULT_KEEP), "prune": pruned.get(node_key(n))}
 
 
 def offset_trend(offsets):
@@ -482,6 +527,7 @@ def api_get_nodes():
             "ssh_target": n.get("ssh_target"),
             "version": n.get("version"),
             "unit": n.get("unit"),
+            "bgsave_keep": n.get("bgsave_keep", DEFAULT_KEEP),
             "replication": replication(n),
         })
     return json.dumps(result)
@@ -523,6 +569,21 @@ def api_bgsave():
         return json.dumps({"ok": True})
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
+
+
+@app.route("/api/nodes/prune", method="POST")
+def api_prune():
+    response.content_type = "application/json"
+    data = request.json or {}
+    n = find_node((data.get("host", "").strip(), int(data.get("port", 0))))
+    if not n:
+        return json.dumps({"ok": False, "error": "not in the node list"})
+    try:
+        keep = read_bgsave({"bgsave_keep": data.get("keep")})["bgsave_keep"]
+    except ValueError as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    result = record_prune(n, keep)
+    return json.dumps({"ok": "error" not in result, **result})
 
 
 @app.route("/api/hosts/discover", method="POST")
@@ -1204,6 +1265,9 @@ function persistenceHtml(p) {
     ['Last BGSAVE status', p.status],
     ['Schedule (snapshot_cron)', p.cron || 'none'],
     ['Directory', p.dir || '(working directory)'],
+    ['Pruning', p.cron ? `after each save, keeping ${p.keep}` : 'manual only (no schedule)'],
+    ['Last prune', p.prune && p.prune.time
+      ? `${new Date(p.prune.time * 1000).toLocaleString()}: ${p.prune.error || p.prune.output}` : '–'],
   ];
   return `<table><tbody>${rows.map(([k, v]) =>
     `<tr><td style="color:#8b949e;width:220px">${k}</td><td>${escHtml(v)}</td></tr>`).join('')}</tbody></table>`
@@ -1283,6 +1347,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="field"><label>MaxMemory</label><input id="s-mem" placeholder="e.g. 1G" style="width:80px"></div>
       <div class="field"><label>Password</label><input id="s-pw" type="password" placeholder="none" style="width:110px"></div>
       <div class="field"><label>BGSAVE path</label><input id="s-bgpath" placeholder="default" title="Snapshot directory on this machine" style="width:120px"></div>
+      <div class="field"><label>Keep backups</label><input id="s-bgkeep" placeholder="24" title="Newest saves kept when pruning" style="width:60px"></div>
       <div class="field"><label>BGSAVE cron</label><input id="s-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
       <div class="field fw"><label>Extra flags</label><input id="s-flags" placeholder="e.g. --proactor_threads=2"></div>
       <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="s-cluster"> Cluster mode</label>
@@ -1305,6 +1370,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="field"><label>Threads</label><input id="p-threads" value="2" title="--proactor_threads; each thread needs 256MB of MaxMem" style="width:60px"></div>
       <div class="field"><label>Password</label><input id="p-pw" type="password" placeholder="none" style="width:110px"></div>
       <div class="field"><label>BGSAVE path</label><input id="p-bgpath" placeholder="default" title="Snapshot directory on the podman host, mounted at /snapshots" style="width:120px"></div>
+      <div class="field"><label>Keep backups</label><input id="p-bgkeep" placeholder="24" title="Newest saves kept when pruning" style="width:60px"></div>
       <div class="field"><label>BGSAVE cron</label><input id="p-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
       <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="p-cluster"> Cluster mode</label>
       <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="p-cascade"> Cascading replication</label>
@@ -1329,6 +1395,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="form-row" style="margin-top:8px">
       <div class="field"><label>SSD path</label><input id="r-ssd-path" placeholder="/var/lib" title="Mount point of a dedicated SSD/NVMe; install refuses if not mounted" style="width:120px"></div>
       <div class="field"><label>BGSAVE path</label><input id="r-bgpath" placeholder="default" title="Snapshot directory on the VM; backups go in a dragonfly-PORT subdirectory" style="width:120px"></div>
+      <div class="field"><label>Keep backups</label><input id="r-bgkeep" placeholder="24" title="Newest saves kept when pruning" style="width:60px"></div>
       <div class="field"><label>BGSAVE cron</label><input id="r-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
       <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="r-cluster"> Cluster mode</label>
       <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="r-cascade"> Cascading replication</label>
@@ -1485,7 +1552,8 @@ async function refreshNodes() {
     const label = `${n.host}:${n.port}`;
     const args = `'${escHtml(n.host)}',${n.port}`;
     const forgetBtn = `<button class="btn" title="Remove from this list; the node itself is not touched" onclick="forgetNode(${args})">Forget</button>`;
-    const bgsaveBtn = n.alive ? `<button class="btn" title="Save a snapshot now (BGSAVE)" onclick="bgsaveNode(${args})">BGSAVE</button>` : '';
+    const bgsaveBtn = n.alive ? `<button class="btn" title="Save a snapshot now (BGSAVE)" onclick="bgsaveNode(${args})">BGSAVE</button>`
+      + (n.runtime !== 'external' ? ` <button class="btn" title="Delete all but the newest backups" onclick="pruneNode(${args},${n.bgsave_keep})">Prune</button>` : '') : '';
     let badge = '';
     let stopBtn = '';
     if (n.runtime === 'podman') {
@@ -1546,6 +1614,14 @@ async function replicate() {
   const d = await api('POST', '/api/replication/start', { host, port, upstream_host, upstream_port, upstream_address });
   log(d.ok ? `${host}:${port} is now replicating.` : `Failed: ${d.error}`, d.ok);
   refreshNodes();
+}
+
+async function pruneNode(host, port, keep) {
+  const answer = prompt(`Keep how many of the newest backups on ${host}:${port}? Older ones are deleted.`, keep);
+  if (answer === null) return;
+  log(`Pruning backups on ${host}:${port}, keeping ${answer}…`);
+  const d = await api('POST', '/api/nodes/prune', { host, port, keep: answer.trim() });
+  log(d.ok ? d.output : `Prune failed: ${d.error}`, d.ok);
 }
 
 async function bgsaveNode(host, port) {
@@ -1670,7 +1746,7 @@ async function startNode() {
   const password = $('s-pw').value;
   log(`Starting dragonfly on port ${port}${cluster_mode ? ' in cluster mode' : ''}…`);
   const d = await api('POST', '/api/nodes/start', { port, maxmemory, flags, cluster_mode, cascading, password,
-    bgsave_path: $('s-bgpath').value.trim(), bgsave_cron: $('s-bgcron').value.trim(), });
+    bgsave_path: $('s-bgpath').value.trim(), bgsave_cron: $('s-bgcron').value.trim(), bgsave_keep: $('s-bgkeep').value.trim(), });
   if (d.ok) {
     log(`Started pid ${d.pid}: ${d.cmd}`, true);
     refreshNodes();
@@ -1701,7 +1777,7 @@ async function installRemote() {
     port: parseInt($('r-port').value), version: $('r-ver').value.trim(),
     maxmemory: $('r-mem').value.trim(), tiered_gb: $('r-ssd').value.trim(), ssd_path: $('r-ssd-path').value.trim(),
     flags: $('r-flags').value.trim(), cluster_mode: $('r-cluster').checked,
-    cascading: $('r-cascade').checked, password: $('r-pw').value, bgsave_path: $('r-bgpath').value.trim(), bgsave_cron: $('r-bgcron').value.trim(),
+    cascading: $('r-cascade').checked, password: $('r-pw').value, bgsave_path: $('r-bgpath').value.trim(), bgsave_cron: $('r-bgcron').value.trim(), bgsave_keep: $('r-bgkeep').value.trim(),
   };
   log(`Installing dragonfly on ${body.ssh_target} port ${body.port}…`);
   const d = await api('POST', '/api/nodes/install', body);
@@ -1763,7 +1839,7 @@ async function startPodman() {
   log(`Launching podman container "${name}" on ${connection ? `connection "${connection}"` : 'the default connection'} port ${port}…`);
   const d = await api('POST', '/api/nodes/start-podman', {
     connection, name, host, port, maxmemory_gb, threads: parseInt($('p-threads').value) || 2,
-    tiered_gb: $('p-ssd').value.trim(), bgsave_path: $('p-bgpath').value.trim(), bgsave_cron: $('p-bgcron').value.trim(),
+    tiered_gb: $('p-ssd').value.trim(), bgsave_path: $('p-bgpath').value.trim(), bgsave_cron: $('p-bgcron').value.trim(), bgsave_keep: $('p-bgkeep').value.trim(),
     cluster_mode: $('p-cluster').checked, cascading: $('p-cascade').checked, password: $('p-pw').value,
   });
   if (d.ok) {
