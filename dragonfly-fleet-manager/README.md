@@ -35,7 +35,7 @@ uv run app.py --bottle_listen_port 8011
 
 ## cluster mode
 
-"Start Local Instance", "Start Podman Container" and "Install on Remote VM" each have a "Cluster mode" checkbox, unchecked by default. Unchecked, the instance runs standalone and accepts reads and writes as soon as it starts. Checked, it starts with `--cluster_mode=yes` and rejects key commands (`ERR Cluster is not yet configured`) until it receives a cluster config: use "Init Cluster" on the first node, then "Attach Node" and "Move Slots" to add more. Connect to a cluster with `redis-cli -c` so it follows `MOVED` redirects. Remote VM nodes remember their mode, so "Start" brings them back up the same way.
+"＋ Add node" opens one form whose "Where" choice (local process, podman container, remote VM over ssh, existing node, or discover on VM) decides which fields it shows. For a local process, podman container or remote VM it has a "Cluster mode" checkbox, unchecked by default. Unchecked, the instance runs standalone and accepts reads and writes as soon as it starts. Checked, it starts with `--cluster_mode=yes` and rejects key commands (`ERR Cluster is not yet configured`) until it receives a cluster config: use "Init Cluster" on the first node, then "Attach Node" and "Move Slots" to add more. Connect to a cluster with `redis-cli -c` so it follows `MOVED` redirects. Remote VM nodes remember their mode, so "Start" brings them back up the same way.
 
 "Cluster Topology" shows the result of `CLUSTER SHARDS` from the first node in the node list that answers it, and names that node. Only nodes started with `--cluster_mode=yes` or `--cluster_mode=emulated` answer. An emulated node reports itself as a one-shard cluster made of itself and its replication upstream, so the table can show a replication pair that is not a cluster.
 
@@ -43,17 +43,17 @@ uv run app.py --bottle_listen_port 8011
 
 "Connection" is the name of a podman connection, as listed by `podman system connection list`. Leave it blank to use podman's default connection, which on a Mac is the local podman machine.
 
-"Start Podman Container" sets the number of Dragonfly threads with its "Threads" field (`--proactor_threads`, default 2). Each thread needs 256MB of "MaxMem", so 1GB allows at most 4 threads; the app refuses a combination that Dragonfly would not start with.
+"＋ Add node" with "Where" set to podman container sets the number of Dragonfly threads with its "Threads" field (`--proactor_threads`, default 2). Each thread needs 256MB of "MaxMem", so 1GB allows at most 4 threads; the app refuses a combination that Dragonfly would not start with.
 
 ## passwords
 
-"Start Local Instance", "Start Podman Container" and "Install on Remote VM" each have a "Password" field. When set, the instance starts with `--requirepass=<password>`. For a node that is already running, enter its password in "Add Existing Node"; adding a listed node again replaces its password, and leaving the field blank clears it. The app uses each node's password for every connection it makes, and passes it as `masterauth` to nodes that replicate from it. Passwords cannot contain spaces.
+"＋ Add node" has a "Password" field. When set, a new instance starts with `--requirepass=<password>`. For a node that is already running, set "Where" to existing node and enter its password; adding a listed node again replaces its password, and leaving the field blank clears it. The app uses each node's password for every connection it makes, and passes it as `masterauth` to nodes that replicate from it. Passwords cannot contain spaces.
 
 Passwords are stored in plain text in `nodes.json`. On remote VMs the password is part of the systemd unit, which is readable only by root. It is also visible to anyone who can list processes on the host running the instance. Commands shown in the output log display it as `***`. The cluster actions ("Init Cluster", "Attach Node", "Move Slots") do not support passwords.
 
 ## installing on remote VMs
 
-"Install on Remote VM" runs over `ssh` from the machine running this app, installs the dragonfly release binary to `/usr/local/bin`, and runs each port as a systemd service named `dragonfly-<port>`. Re-running it is safe: it skips the download when the version is already installed and restarts only when something changed.
+"＋ Add node" with "Where" set to remote VM runs over `ssh` from the machine running this app, installs the dragonfly release binary to `/usr/local/bin`, and runs each port as a systemd service named `dragonfly-<port>`. Re-running it is safe: it skips the download when the version is already installed and restarts only when something changed.
 
 Each VM needs:
 - Linux with systemd, on x86_64 or aarch64
@@ -73,7 +73,7 @@ The "Replication" section sets up master-replica replication between nodes in th
 - **Replicate**: pick a replica and the node to replicate from. The replica discards its own data and copies the upstream's. The upstream can be a master, or a replica started with "Cascading replication" to form a chain (A → B → C).
 - **Promote**: stops a replica from replicating and makes it a master again; it keeps the data it has.
 
-"Cascading replication" on the start and install forms adds `--experimental_cascaded_partial_sync=true`, which Dragonfly requires on any replica that other nodes replicate from. The flag is experimental. It is set at startup, so a node needs it before it can serve as a middle link in a chain.
+"Cascading replication", under "Advanced" in "＋ Add node", adds `--experimental_cascaded_partial_sync=true`, which Dragonfly requires on any replica that other nodes replicate from. The flag is experimental. It is set at startup, so a node needs it before it can serve as a middle link in a chain.
 
 The replica connects to its upstream itself, using the upstream's address from the node list. If that address only works from this machine (for example `localhost` when the replica runs in a container or on another VM), enter the address the replica can reach in "Upstream address as the replica sees it".
 

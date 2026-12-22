@@ -1097,6 +1097,7 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
   select { padding: 5px 8px; border: 1px solid #30363d; border-radius: 6px; background: #161b22;
            color: #e6edf3; font-size: 13px; }
   .fw { width: 100%; }
+  [hidden] { display: none !important; }
   .check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #8b949e; padding-bottom: 6px; cursor: pointer; }
   .check input { width: auto; }
   details { margin-bottom: 8px; }
@@ -1105,7 +1106,7 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
                      border: 1px solid #30363d; font-size: 13px; }
   details summary:hover { background: #21262d; }
   details summary::after { content: "+"; color: #58a6ff; }
-  details[open] summary::after { content: "−"; }
+  details[open] > summary::after { content: "−"; }
   details .inner { padding: 16px; border: 1px solid #30363d; border-top: none;
                     border-radius: 0 0 6px 6px; background: #0d1117; }
   table { width: 100%; border-collapse: collapse; }
@@ -1341,69 +1342,54 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h2>Nodes</h2>
     <div id="node-list"><div class="empty-state">No nodes yet.</div></div>
 
-    <h3>Start Local Instance</h3>
-    <div class="form-row">
-      <div class="field"><label>Port</label><input id="s-port" value="6379" style="width:80px"></div>
-      <div class="field"><label>MaxMemory</label><input id="s-mem" placeholder="e.g. 1G" style="width:80px"></div>
-      <div class="field"><label>Password</label><input id="s-pw" type="password" placeholder="none" style="width:110px"></div>
-      <div class="field"><label>BGSAVE path</label><input id="s-bgpath" placeholder="default" title="Snapshot directory on this machine" style="width:120px"></div>
-      <div class="field"><label>Keep backups</label><input id="s-bgkeep" placeholder="24" title="Newest saves kept when pruning" style="width:60px"></div>
-      <div class="field"><label>BGSAVE cron</label><input id="s-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
-      <div class="field fw"><label>Extra flags</label><input id="s-flags" placeholder="e.g. --proactor_threads=2"></div>
-      <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="s-cluster"> Cluster mode</label>
-      <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="s-cascade"> Cascading replication</label>
-      <button class="btn primary" onclick="startNode()">Start</button>
-    </div>
-
-    <h3>Start Podman Container</h3>
-    <div class="form-row">
-      <div class="field" style="flex:1"><label>Connection</label><input id="p-conn" placeholder="default connection"></div>
-      <div class="field" style="flex:1"><label>Container name</label><input id="p-name" placeholder="e.g. df-6379"></div>
-    </div>
-    <div class="form-row" style="margin-top:8px">
-      <div class="field" style="flex:1"><label>Host (for redis)</label><input id="p-host" value="localhost"></div>
-      <div class="field"><label>Port</label><input id="p-port" value="6379" style="width:70px"></div>
-      <div class="field"><label>MaxMem (GB)</label><input id="p-mem" value="1" style="width:70px"></div>
-      <div class="field"><label>SSD (GB)</label><input id="p-ssd" placeholder="none" title="Tiered storage, at most 8x MaxMem" style="width:70px"></div>
-    </div>
-    <div class="form-row" style="margin-top:8px">
-      <div class="field"><label>Threads</label><input id="p-threads" value="2" title="--proactor_threads; each thread needs 256MB of MaxMem" style="width:60px"></div>
-      <div class="field"><label>Password</label><input id="p-pw" type="password" placeholder="none" style="width:110px"></div>
-      <div class="field"><label>BGSAVE path</label><input id="p-bgpath" placeholder="default" title="Snapshot directory on the podman host, mounted at /snapshots" style="width:120px"></div>
-      <div class="field"><label>Keep backups</label><input id="p-bgkeep" placeholder="24" title="Newest saves kept when pruning" style="width:60px"></div>
-      <div class="field"><label>BGSAVE cron</label><input id="p-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
-      <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="p-cluster"> Cluster mode</label>
-      <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="p-cascade"> Cascading replication</label>
-      <button class="btn primary" onclick="startPodman()">Run</button>
-    </div>
-
-    <h3>Install on Remote VM (ssh)</h3>
-    <div class="form-row">
-      <div class="field" style="flex:1"><label>SSH target (user@host or alias)</label><input id="r-target" placeholder="e.g. ubuntu@10.0.0.5"></div>
-      <div class="field" style="flex:1"><label>Cluster address</label><input id="r-host" placeholder="default: ssh host"></div>
-    </div>
-    <div class="form-row" style="margin-top:8px">
-      <div class="field" style="flex:1"><label>SSH private key (path on this machine)</label><input id="r-key" placeholder="default: ssh config/agent, e.g. ~/.ssh/aws_key.pem"></div>
-    </div>
-    <div class="form-row" style="margin-top:8px">
-      <div class="field"><label>Port</label><input id="r-port" value="6379" style="width:70px"></div>
-      <div class="field"><label>Version</label><input id="r-ver" placeholder="latest" style="width:80px"></div>
-      <div class="field"><label>MaxMemory</label><input id="r-mem" placeholder="e.g. 4G" style="width:80px"></div>
-      <div class="field"><label>SSD (GB)</label><input id="r-ssd" placeholder="none" title="Tiered storage, at most 8x MaxMemory" style="width:70px"></div>
-      <div class="field"><label>Password</label><input id="r-pw" type="password" placeholder="none" style="width:110px"></div>
-    </div>
-    <div class="form-row" style="margin-top:8px">
-      <div class="field"><label>SSD path</label><input id="r-ssd-path" placeholder="/var/lib" title="Mount point of a dedicated SSD/NVMe; install refuses if not mounted" style="width:120px"></div>
-      <div class="field"><label>BGSAVE path</label><input id="r-bgpath" placeholder="default" title="Snapshot directory on the VM; backups go in a dragonfly-PORT subdirectory" style="width:120px"></div>
-      <div class="field"><label>Keep backups</label><input id="r-bgkeep" placeholder="24" title="Newest saves kept when pruning" style="width:60px"></div>
-      <div class="field"><label>BGSAVE cron</label><input id="r-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
-      <label class="check" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="r-cluster"> Cluster mode</label>
-      <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="r-cascade"> Cascading replication</label>
-    </div>
-    <div class="form-row" style="margin-top:8px">
-      <div class="field" style="flex:1"><label>Extra flags</label><input id="r-flags" placeholder="e.g. --proactor_threads=2"></div>
-      <button class="btn primary" onclick="installRemote()">Install</button>
-    </div>
+    <details id="add-node">
+      <summary>＋ Add node</summary>
+      <div class="inner" id="add-form">
+        <div class="form-row">
+          <div class="field" style="flex:1"><label>Where</label><select id="n-where">
+            <option value="local">Local process</option>
+            <option value="podman">Podman container</option>
+            <option value="ssh">Remote VM (ssh)</option>
+            <option value="existing">Existing node</option>
+            <option value="discover">Discover on VM</option>
+          </select></div>
+        </div>
+        <div class="form-row" style="margin-top:8px">
+          <div class="field fw" data-only="ssh"><label>SSH target (user@host or alias)</label><input id="n-target" placeholder="e.g. ubuntu@10.0.0.5"></div>
+          <div class="field fw" data-only="ssh"><label>Cluster address</label><input id="n-addr" placeholder="default: ssh host"></div>
+          <div class="field fw" data-only="ssh"><label>SSH private key (path on this machine)</label><input id="n-key" placeholder="default: ssh config/agent, e.g. ~/.ssh/aws_key.pem"></div>
+          <div class="field fw" data-only="podman"><label>Connection</label><input id="n-conn" placeholder="default connection"></div>
+          <div class="field fw" data-only="podman"><label>Container name</label><input id="n-name" placeholder="e.g. df-6379"></div>
+          <div class="field fw" data-only="podman existing"><label>Host</label><input id="n-host" value="localhost" title="Host (for redis): the address clients connect to"></div>
+          <div class="field fw" data-only="discover"><label>Discover on VM</label><input id="n-discover-host" placeholder="host of an ssh node"></div>
+          <div class="field" data-only="local podman ssh existing"><label>Port</label><input id="n-port" value="6379" style="width:70px"></div>
+          <div class="field" data-only="ssh"><label>Version</label><input id="n-ver" placeholder="latest" style="width:80px"></div>
+          <div class="field" data-only="local ssh"><label>MaxMemory</label><input id="n-mem" placeholder="e.g. 1G" style="width:80px"></div>
+          <div class="field" data-only="podman"><label>MaxMem (GB)</label><input id="n-mem-gb" value="1" style="width:70px"></div>
+          <div class="field" data-only="podman"><label>Threads</label><input id="n-threads" value="2" title="--proactor_threads; each thread needs 256MB of MaxMem" style="width:60px"></div>
+          <div class="field" data-only="podman ssh"><label>SSD (GB)</label><input id="n-ssd" placeholder="none" title="Tiered storage, at most 8x MaxMemory" style="width:70px"></div>
+          <div class="field" data-only="ssh" data-needs="n-ssd"><label>SSD path</label><input id="n-ssd-path" placeholder="/var/lib" title="Mount point of a dedicated SSD/NVMe; install refuses if not mounted" style="width:120px"></div>
+          <div class="field" data-only="local podman ssh existing"><label>Password</label><input id="n-pw" type="password" placeholder="none" style="width:110px"></div>
+          <label class="check" data-only="local podman ssh" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="n-cluster"> Cluster mode</label>
+        </div>
+        <details data-only="local podman ssh" style="margin-top:8px">
+          <summary>Persistence</summary>
+          <div class="inner"><div class="form-row">
+            <div class="field"><label>BGSAVE path</label><input id="n-bgpath" placeholder="default" title="Snapshot directory on the instance's host" style="width:120px"></div>
+            <div class="field"><label>Keep backups</label><input id="n-bgkeep" placeholder="24" title="Newest saves kept when pruning" style="width:60px"></div>
+            <div class="field"><label>BGSAVE cron</label><input id="n-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
+          </div></div>
+        </details>
+        <details data-only="local podman ssh">
+          <summary>Advanced</summary>
+          <div class="inner"><div class="form-row">
+            <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="n-cascade"> Cascading replication</label>
+            <div class="field fw" data-only="local ssh"><label>Extra flags</label><input id="n-flags" placeholder="e.g. --proactor_threads=2"></div>
+          </div></div>
+        </details>
+        <button id="n-go" class="btn primary" style="margin-top:8px" onclick="WHERE[$('n-where').value].run()">Start</button>
+      </div>
+    </details>
 
     <datalist id="cron-presets">
       <option value="*/15 * * * *">every 15 minutes</option>
@@ -1412,26 +1398,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <option value="0 2 * * *">daily at 02:00</option>
     </datalist>
 
-    <h3>Add Existing Node</h3>
-    <div class="form-row">
-      <div class="field" style="flex:1"><label>Host</label><input id="a-host" value="localhost"></div>
-      <div class="field"><label>Port</label><input id="a-port" value="6379" style="width:80px"></div>
-    </div>
-    <div class="form-row" style="margin-top:8px">
-      <div class="field"><label>Password</label><input id="a-pw" type="password" placeholder="none" style="width:90px"></div>
-      <button class="btn" title="Adds the node, or updates the password of one already listed" onclick="addNode()">Add</button>
-    </div>
-    <div class="form-row" style="margin-top:8px">
-      <div class="field" style="flex:1"><label>Discover on VM</label><input id="d-host" placeholder="host of an ssh node"></div>
-      <button class="btn" title="Find Dragonfly processes this app did not install, to monitor" onclick="discoverHost()">Discover</button>
-    </div>
-
-    <h3>Change Host Address</h3>
-    <div class="form-row">
-      <div class="field" style="flex:1"><label>Old address</label><input id="ra-old" placeholder="e.g. 23.23.34.9"></div>
-      <div class="field" style="flex:1"><label>New address</label><input id="ra-new" placeholder="e.g. 54.12.0.7"></div>
-      <button class="btn" title="Moves every node on that host, including its ssh target" onclick="readdressHost()">Change</button>
-    </div>
+    <details>
+      <summary>Change host address</summary>
+      <div class="inner"><div class="form-row">
+        <div class="field" style="flex:1"><label>Old address</label><input id="ra-old" placeholder="e.g. 23.23.34.9"></div>
+        <div class="field" style="flex:1"><label>New address</label><input id="ra-new" placeholder="e.g. 54.12.0.7"></div>
+        <button class="btn" title="Moves every node on that host, including its ssh target" onclick="readdressHost()">Change</button>
+      </div></div>
+    </details>
   </div>
 
   <!-- Right: topology + actions + log -->
@@ -1547,7 +1521,11 @@ function log(msg, ok) {
 async function refreshNodes() {
   const data = await api('GET', '/api/nodes');
   const el = $('node-list');
-  if (!data.length) { el.innerHTML = '<div class="empty-state">No nodes yet.</div>'; return; }
+  if (!data.length) {
+    if (!addNodeOpened) addNodeOpened = $('add-node').open = true;
+    el.innerHTML = '<div class="empty-state">No nodes yet.</div>';
+    return;
+  }
   el.innerHTML = data.map(n => {
     const label = `${n.host}:${n.port}`;
     const args = `'${escHtml(n.host)}',${n.port}`;
@@ -1631,7 +1609,7 @@ async function bgsaveNode(host, port) {
 }
 
 async function discoverHost() {
-  const host = $('d-host').value.trim();
+  const host = $('n-discover-host').value.trim();
   log(`Looking for Dragonfly processes on ${host}…`);
   const d = await api('POST', '/api/hosts/discover', { host });
   if (!d.ok) { log(`Failed: ${d.error}`, false); return; }
@@ -1643,7 +1621,7 @@ async function discoverHost() {
   for (const f of fresh) {
     const res = await api('POST', '/api/nodes/add', { host, port: f.port, unit: f.unit });
     log(res.ok ? `Added ${host}:${f.port} (${f.unit}).` : `Failed: ${res.error}`, res.ok);
-    if (f.auth) log(`${host}:${f.port} needs its password: set it with Add Existing Node.`, false);
+    if (f.auth) log(`${host}:${f.port} needs its password: set it with Add node, Existing node.`, false);
   }
   refreshNodes();
 }
@@ -1737,16 +1715,33 @@ async function refreshMetrics() {
   }).join('');
 }
 
+const WHERE = {
+  local:    { label: 'Start',    run: startNode },
+  podman:   { label: 'Run',      run: startPodman },
+  ssh:      { label: 'Install',  run: installRemote },
+  existing: { label: 'Add',      run: addNode },
+  discover: { label: 'Discover', run: discoverHost },
+};
+
+function showWhere() {
+  const where = $('n-where').value;
+  document.querySelectorAll('#add-form [data-only], #add-form [data-needs]').forEach(el => {
+    const only = el.dataset.only, needs = el.dataset.needs;
+    el.hidden = (!!only && !only.split(' ').includes(where)) || (!!needs && !$(needs).value.trim());
+  });
+  $('n-go').textContent = WHERE[where].label;
+}
+
+const launchOpts = () => ({
+  port: parseInt($('n-port').value), password: $('n-pw').value,
+  cluster_mode: $('n-cluster').checked, cascading: $('n-cascade').checked,
+  bgsave_path: $('n-bgpath').value.trim(), bgsave_cron: $('n-bgcron').value.trim(), bgsave_keep: $('n-bgkeep').value.trim(),
+});
+
 async function startNode() {
-  const port = parseInt($('s-port').value);
-  const maxmemory = $('s-mem').value.trim();
-  const flags = $('s-flags').value.trim();
-  const cluster_mode = $('s-cluster').checked;
-  const cascading = $('s-cascade').checked;
-  const password = $('s-pw').value;
-  log(`Starting dragonfly on port ${port}${cluster_mode ? ' in cluster mode' : ''}…`);
-  const d = await api('POST', '/api/nodes/start', { port, maxmemory, flags, cluster_mode, cascading, password,
-    bgsave_path: $('s-bgpath').value.trim(), bgsave_cron: $('s-bgcron').value.trim(), bgsave_keep: $('s-bgkeep').value.trim(), });
+  const body = { ...launchOpts(), maxmemory: $('n-mem').value.trim(), flags: $('n-flags').value.trim() };
+  log(`Starting dragonfly on port ${body.port}${body.cluster_mode ? ' in cluster mode' : ''}…`);
+  const d = await api('POST', '/api/nodes/start', body);
   if (d.ok) {
     log(`Started pid ${d.pid}: ${d.cmd}`, true);
     refreshNodes();
@@ -1756,9 +1751,9 @@ async function startNode() {
 }
 
 async function addNode() {
-  const host = $('a-host').value.trim();
-  const port = parseInt($('a-port').value);
-  const d = await api('POST', '/api/nodes/add', { host, port, password: $('a-pw').value });
+  const host = $('n-host').value.trim();
+  const port = parseInt($('n-port').value);
+  const d = await api('POST', '/api/nodes/add', { host, port, password: $('n-pw').value });
   if (!d.ok) log(`Failed: ${d.error}`, false);
   refreshNodes();
 }
@@ -1773,11 +1768,10 @@ async function stopNode(host, port) {
 
 async function installRemote() {
   const body = {
-    ssh_target: $('r-target').value.trim(), host: $('r-host').value.trim(), ssh_key: $('r-key').value.trim(),
-    port: parseInt($('r-port').value), version: $('r-ver').value.trim(),
-    maxmemory: $('r-mem').value.trim(), tiered_gb: $('r-ssd').value.trim(), ssd_path: $('r-ssd-path').value.trim(),
-    flags: $('r-flags').value.trim(), cluster_mode: $('r-cluster').checked,
-    cascading: $('r-cascade').checked, password: $('r-pw').value, bgsave_path: $('r-bgpath').value.trim(), bgsave_cron: $('r-bgcron').value.trim(), bgsave_keep: $('r-bgkeep').value.trim(),
+    ...launchOpts(),
+    ssh_target: $('n-target').value.trim(), host: $('n-addr').value.trim(), ssh_key: $('n-key').value.trim(),
+    version: $('n-ver').value.trim(), maxmemory: $('n-mem').value.trim(),
+    tiered_gb: $('n-ssd').value.trim(), ssd_path: $('n-ssd-path').value.trim(), flags: $('n-flags').value.trim(),
   };
   log(`Installing dragonfly on ${body.ssh_target} port ${body.port}…`);
   const d = await api('POST', '/api/nodes/install', body);
@@ -1831,17 +1825,15 @@ async function uninstallSsh(host, port) {
 }
 
 async function startPodman() {
-  const connection = $('p-conn').value.trim();
-  const name = $('p-name').value.trim();
-  const host = $('p-host').value.trim();
-  const port = parseInt($('p-port').value);
-  const maxmemory_gb = parseInt($('p-mem').value) || 1;
+  const body = {
+    ...launchOpts(),
+    connection: $('n-conn').value.trim(), name: $('n-name').value.trim(), host: $('n-host').value.trim(),
+    maxmemory_gb: parseInt($('n-mem-gb').value) || 1, threads: parseInt($('n-threads').value) || 2,
+    tiered_gb: $('n-ssd').value.trim(),
+  };
+  const { connection, name, port } = body;
   log(`Launching podman container "${name}" on ${connection ? `connection "${connection}"` : 'the default connection'} port ${port}…`);
-  const d = await api('POST', '/api/nodes/start-podman', {
-    connection, name, host, port, maxmemory_gb, threads: parseInt($('p-threads').value) || 2,
-    tiered_gb: $('p-ssd').value.trim(), bgsave_path: $('p-bgpath').value.trim(), bgsave_cron: $('p-bgcron').value.trim(), bgsave_keep: $('p-bgkeep').value.trim(),
-    cluster_mode: $('p-cluster').checked, cascading: $('p-cascade').checked, password: $('p-pw').value,
-  });
+  const d = await api('POST', '/api/nodes/start-podman', body);
   if (d.ok) {
     log(`Container started (${d.container_id}): ${d.cmd}`, true);
     refreshNodes();
@@ -1879,6 +1871,10 @@ async function clusterAction(action) {
 }
 
 // Boot
+let addNodeOpened = false;
+$('n-where').addEventListener('change', showWhere);
+$('add-form').addEventListener('input', showWhere);
+showWhere();
 refreshNodes();
 refreshTopology();
 refreshMetrics();
