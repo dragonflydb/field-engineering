@@ -515,6 +515,7 @@ def api_get_nodes():
     result = []
     for n in nodes:
         proc = processes.get(node_key(n))
+        info = last_info.get(node_key(n)) if is_alive(n) else None
         result.append({
             "host": n["host"],
             "port": n["port"],
@@ -529,6 +530,7 @@ def api_get_nodes():
             "unit": n.get("unit"),
             "bgsave_keep": n.get("bgsave_keep", DEFAULT_KEEP),
             "replication": replication(n),
+            "cluster": bool(info and info.get("cluster_enabled")),
         })
     return json.dumps(result)
 
@@ -1129,6 +1131,12 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
   #log { background: #010409; border: 1px solid #30363d; border-radius: 6px; padding: 12px;
           font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 220px;
           overflow-y: auto; color: #8b949e; min-height: 60px; }
+  #log-drawer { position: sticky; bottom: 0; margin: auto 0 0; padding: 8px 20px;
+                background: #0d1117; border-top: 1px solid #30363d; }
+  #log-drawer > summary { color: #8b949e; }
+  #log-drawer #log { margin-top: 8px; }
+  #log-last { flex: 1; min-width: 0; margin: 0 12px; overflow: hidden; text-overflow: ellipsis;
+              white-space: nowrap; font-family: monospace; font-size: 12px; }
   .log-ok { color: #3fb950; }
   .log-err { color: #f85149; }
   .empty-state { color: #484f58; font-size: 13px; padding: 12px 0; }
@@ -1428,14 +1436,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </details>
   </div>
 
-  <!-- Right: topology + actions + log -->
+  <!-- Right: cluster + metrics + log -->
   <div class="main">
-    <div class="section">
-      <h2>Cluster Topology &nbsp;<span id="topo-status" style="font-size:11px;color:#484f58;text-transform:none;letter-spacing:0"></span></h2>
-      <table>
+    <div class="section" id="cluster-section" hidden>
+      <h2>Cluster &nbsp;<span id="topo-status" style="font-size:11px;color:#484f58;text-transform:none;letter-spacing:0"></span></h2>
+      <table style="margin-bottom:12px">
         <thead><tr><th>Host</th><th>Port</th><th>Role</th><th>Slot Ranges</th></tr></thead>
         <tbody id="topo-body"><tr><td colspan="4" style="color:#484f58">No topology data.</td></tr></tbody>
       </table>
+
+      <details>
+        <summary>Init Cluster — configure first node as single-node cluster</summary>
+        <div class="inner">
+          <div class="form-row">
+            <div class="field" style="flex:1"><label>Node</label><select id="ci-node" class="cluster-select"></select></div>
+            <button class="btn primary" onclick="clusterAction('init')">Init</button>
+          </div>
+        </div>
+      </details>
+
+      <details>
+        <summary>Attach Node — add a new node to the cluster</summary>
+        <div class="inner">
+          <div class="form-row">
+            <div class="field" style="flex:1"><label>Existing cluster node</label><select id="at-target" class="cluster-select"></select></div>
+            <div class="field" style="flex:1"><label>New node</label><select id="at-new" class="cluster-select"></select></div>
+            <button class="btn primary" onclick="clusterAction('attach')">Attach</button>
+          </div>
+        </div>
+      </details>
+
+      <details>
+        <summary>Move Slots — reassign a slot range to a different node</summary>
+        <div class="inner">
+          <div class="form-row">
+            <div class="field" style="flex:1"><label>Destination</label><select id="mv-target" class="cluster-select"></select></div>
+            <div class="field"><label>Slot start</label><input id="mv-ss" value="0" style="width:70px"></div>
+            <div class="field"><label>Slot end</label><input id="mv-se" value="2730" style="width:70px"></div>
+            <button class="btn primary" onclick="clusterAction('move')">Move</button>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div class="section">
@@ -1451,53 +1492,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div id="metric-cards" class="metric-cards"><div class="empty-state">No metrics yet.</div></div>
     </div>
 
-    <div class="section">
-      <h2>Cluster Actions</h2>
-
-      <details>
-        <summary>Init Cluster — configure first node as single-node cluster</summary>
-        <div class="inner">
-          <div class="form-row">
-            <div class="field" style="flex:1"><label>Host</label><input id="ci-host" value="localhost"></div>
-            <div class="field"><label>Port</label><input id="ci-port" value="6379" style="width:80px"></div>
-            <button class="btn primary" onclick="clusterAction('init')">Init</button>
-          </div>
-        </div>
-      </details>
-
-      <details>
-        <summary>Attach Node — add a new node to the cluster</summary>
-        <div class="inner">
-          <div class="form-row">
-            <div class="field" style="flex:1"><label>Target host (existing cluster node)</label><input id="at-th" value="localhost"></div>
-            <div class="field"><label>Port</label><input id="at-tp" value="6379" style="width:80px"></div>
-          </div>
-          <div class="form-row" style="margin-top:8px">
-            <div class="field" style="flex:1"><label>New node host</label><input id="at-ah" value="localhost"></div>
-            <div class="field"><label>Port</label><input id="at-ap" value="6380" style="width:80px"></div>
-            <button class="btn primary" onclick="clusterAction('attach')">Attach</button>
-          </div>
-        </div>
-      </details>
-
-      <details>
-        <summary>Move Slots — reassign a slot range to a different node</summary>
-        <div class="inner">
-          <div class="form-row">
-            <div class="field" style="flex:1"><label>Destination host</label><input id="mv-th" value="localhost"></div>
-            <div class="field"><label>Port</label><input id="mv-tp" value="6380" style="width:80px"></div>
-            <div class="field"><label>Slot start</label><input id="mv-ss" value="0" style="width:70px"></div>
-            <div class="field"><label>Slot end</label><input id="mv-se" value="2730" style="width:70px"></div>
-            <button class="btn primary" onclick="clusterAction('move')">Move</button>
-          </div>
-        </div>
-      </details>
-    </div>
-
-    <div class="section" style="flex:1">
-      <h2>Output Log</h2>
-      <div id="log">Ready.</div>
-    </div>
+    <details id="log-drawer">
+      <summary>Output log <span id="log-last">Ready.</span></summary>
+      <div id="log">Ready.\n</div>
+    </details>
   </div>
 </div>
 
@@ -1509,6 +1507,10 @@ function log(msg, ok) {
   const ts = new Date().toLocaleTimeString();
   el.innerHTML += `<span class="${cls}">[${ts}] ${escHtml(msg)}</span>\n`;
   el.scrollTop = el.scrollHeight;
+  const last = $('log-last');
+  last.textContent = msg;
+  last.className = cls;
+  if (ok === false) $('log-drawer').open = true;
 }
 
 const ACTIONS = [
@@ -1560,6 +1562,9 @@ async function refreshNodes() {
   }
   renderDrawer();
   fillNodeSelects(data);
+  const section = $('cluster-section'), wasHidden = section.hidden;
+  section.hidden = !data.some(n => n.cluster);
+  if (wasHidden && !section.hidden) refreshTopology();
 }
 
 function renderDrawer() {
@@ -1601,14 +1606,24 @@ async function loadInfo(key) {
   el.innerHTML = escHtml(text) + link;
 }
 
-function fillNodeSelects(data) {
-  const options = data.map(n => `${n.host}:${n.port}`).filter(a => a !== openKey).map(a => `<option>${escHtml(a)}</option>`).join('');
-  const s = $('rp-upstream');
-  if (s.dataset.options === options) return;  // rebuilding would close an open dropdown
+function fillSelect(s, addrs) {
+  const options = addrs.map(a => `<option>${escHtml(a)}</option>`).join('');
+  if (s.dataset.options === options) return false;  // rebuilding would close an open dropdown
   const kept = s.value;
   s.innerHTML = s.dataset.options = options;
   s.value = kept;
   if (s.selectedIndex < 0) s.selectedIndex = 0;
+  return true;
+}
+
+function fillNodeSelects(data) {
+  const addr = n => `${n.host}:${n.port}`;
+  fillSelect($('rp-upstream'), data.map(addr).filter(a => a !== openKey));
+  const cluster = data.filter(n => n.cluster).map(addr);
+  document.querySelectorAll('.cluster-select').forEach(s => {
+    if (fillSelect(s, cluster) && s.id === 'at-new' && s.value === $('at-target').value)
+      s.value = cluster.find(a => a !== s.value) ?? s.value;
+  });
 }
 
 function splitAddr(a) {
@@ -1683,6 +1698,7 @@ async function promote(host, port) {
 }
 
 async function refreshTopology() {
+  if ($('cluster-section').hidden) return;
   const { source, nodes: data } = await api('GET', '/api/topology');
   const tbody = $('topo-body');
   const status = $('topo-status');
@@ -1823,6 +1839,7 @@ async function startSsh(host, port) {
 }
 
 async function followJob(id) {
+  $('log-drawer').open = true;
   let since = 0;
   for (;;) {
     const d = await api('GET', `/api/jobs/${id}?since=${since}`);
@@ -1867,19 +1884,20 @@ async function startPodman() {
 async function clusterAction(action) {
   let body, path;
   if (action === 'init') {
-    body = { host: $('ci-host').value.trim(), port: parseInt($('ci-port').value) };
+    const [host, port] = splitAddr($('ci-node').value);
+    body = { host, port };
     path = '/api/cluster/init';
     log(`Initialising cluster on ${body.host}:${body.port}…`);
   } else if (action === 'attach') {
-    body = {
-      target_host: $('at-th').value.trim(), target_port: parseInt($('at-tp').value),
-      attach_host: $('at-ah').value.trim(), attach_port: parseInt($('at-ap').value),
-    };
+    const [target_host, target_port] = splitAddr($('at-target').value);
+    const [attach_host, attach_port] = splitAddr($('at-new').value);
+    body = { target_host, target_port, attach_host, attach_port };
     path = '/api/cluster/attach';
     log(`Attaching ${body.attach_host}:${body.attach_port} to ${body.target_host}:${body.target_port}…`);
   } else {
+    const [target_host, target_port] = splitAddr($('mv-target').value);
     body = {
-      target_host: $('mv-th').value.trim(), target_port: parseInt($('mv-tp').value),
+      target_host, target_port,
       slot_start: parseInt($('mv-ss').value), slot_end: parseInt($('mv-se').value),
     };
     path = '/api/cluster/move';
