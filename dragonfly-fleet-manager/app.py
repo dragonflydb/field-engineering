@@ -1070,8 +1070,19 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
   .panel { padding: 20px; overflow-y: auto; border-right: 1px solid #30363d; }
   .main { display: flex; flex-direction: column; gap: 0; overflow-y: auto; }
   .section { padding: 20px; border-bottom: 1px solid #30363d; }
-  .node-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px;
-               border-radius: 6px; margin-bottom: 4px; background: #161b22; }
+  .node-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 24px 6px 8px; cursor: pointer;
+               position: relative; border-radius: 6px; margin-bottom: 4px; background: #161b22; border: 1px solid transparent; }
+  .node-row:hover { border-color: #30363d; }
+  .node-row::after { content: "\\25B8"; color: #484f58; position: absolute; right: 8px; top: 6px; }
+  .node-row.open { border-color: #30363d; border-radius: 6px 6px 0 0; margin-bottom: 0; }
+  .node-row.open::after { content: "\\25BE"; color: #58a6ff; }
+  .node-row .node-label { flex: 1 0 auto; }
+  .node-row .badge { white-space: nowrap; }
+  .node-drawer { padding: 12px; margin-bottom: 4px; border: 1px solid #30363d; border-top: none;
+                  border-radius: 0 0 6px 6px; background: #0d1117; display: flex; flex-direction: column; gap: 10px; }
+  #drawer-info { font-size: 11px; color: #8b949e; font-family: monospace; overflow-wrap: anywhere; }
+  #drawer-info a { color: #58a6ff; font-family: system-ui, sans-serif; }
+  #drawer-actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
   .dot.up { background: #3fb950; }
   .dot.down { background: #f85149; }
@@ -1120,9 +1131,6 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
           overflow-y: auto; color: #8b949e; min-height: 60px; }
   .log-ok { color: #3fb950; }
   .log-err { color: #f85149; }
-  .node-info-popup { display: none; font-size: 11px; color: #8b949e; margin-top: 4px;
-                      padding: 6px 8px; background: #010409; border-radius: 4px;
-                      font-family: monospace; }
   .empty-state { color: #484f58; font-size: 13px; padding: 12px 0; }
   .warn-count { font-size: 11px; color: #d29922; text-transform: none; letter-spacing: 0; }
   .metric-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; margin-top: 12px; }
@@ -1341,6 +1349,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="panel">
     <h2>Nodes</h2>
     <div id="node-list"><div class="empty-state">No nodes yet.</div></div>
+    <div id="node-drawer" class="node-drawer" hidden>
+      <div id="drawer-info"></div>
+      <div id="drawer-actions"></div>
+      <div id="drawer-repl">
+        <div class="form-row">
+          <div class="field fw"><label>Replicate from</label><select id="rp-upstream" class="node-select"></select></div>
+          <div class="field fw"><label>Upstream address as the replica sees it</label><input id="rp-addr" placeholder="default: its address in the node list"></div>
+          <button class="btn primary" onclick="replicate()">Replicate</button>
+        </div>
+        <div style="margin-top:8px;font-size:11px;color:#8b949e">The replica discards its data and copies the upstream's. To replicate from a replica, that replica must have been started with cascading replication.</div>
+      </div>
+    </div>
 
     <details id="add-node">
       <summary>＋ Add node</summary>
@@ -1432,33 +1452,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="section">
-      <h2>Replication</h2>
-
-      <details>
-        <summary>Replicate — make a node a replica of another (master or, with cascading, a replica)</summary>
-        <div class="inner">
-          <div class="form-row">
-            <div class="field"><label>Replica</label><select id="rp-replica" class="node-select"></select></div>
-            <div class="field"><label>Replicate from</label><select id="rp-upstream" class="node-select"></select></div>
-            <div class="field" style="flex:1"><label>Upstream address as the replica sees it</label><input id="rp-addr" placeholder="default: its address in the node list"></div>
-            <button class="btn primary" onclick="replicate()">Replicate</button>
-          </div>
-          <div style="margin-top:8px;font-size:11px;color:#8b949e">The replica discards its data and copies the upstream's. To replicate from a replica, that replica must have been started with cascading replication.</div>
-        </div>
-      </details>
-
-      <details>
-        <summary>Promote — stop replicating and become a master</summary>
-        <div class="inner">
-          <div class="form-row">
-            <div class="field"><label>Node</label><select id="pr-node" class="node-select"></select></div>
-            <button class="btn primary" onclick="promote()">Promote</button>
-          </div>
-        </div>
-      </details>
-    </div>
-
-    <div class="section">
       <h2>Cluster Actions</h2>
 
       <details>
@@ -1518,64 +1511,104 @@ function log(msg, ok) {
   el.scrollTop = el.scrollHeight;
 }
 
+const ACTIONS = [
+  { label: 'BGSAVE', when: n => n.alive, run: n => bgsaveNode(n.host, n.port), title: 'Save a snapshot now (BGSAVE)' },
+  { label: 'Prune', when: n => n.alive && n.runtime !== 'external', run: n => pruneNode(n.host, n.port, n.bgsave_keep), title: 'Delete all but the newest backups' },
+  { label: 'Promote', when: n => n.alive && n.replication?.role === 'replica', run: n => promote(n.host, n.port), title: 'Stop replicating and become a master' },
+  { label: 'Start', when: n => n.runtime === 'ssh' && !n.alive, run: n => startSsh(n.host, n.port) },
+  { label: 'Stop', danger: true, when: n => n.runtime === 'podman' || (n.runtime === 'ssh' && n.alive) || (n.managed && n.runtime !== 'ssh'), run: n => stopNode(n.host, n.port) },
+  { label: 'Uninstall', danger: true, when: n => n.runtime === 'ssh', run: n => uninstallSsh(n.host, n.port), title: 'Stop the service and delete it and its data from the VM' },
+  { label: 'Forget', when: n => (n.runtime === 'ssh' && !n.alive) || (n.runtime !== 'ssh' && n.runtime !== 'podman' && !n.managed), run: n => forgetNode(n.host, n.port), title: 'Remove from this list; the node itself is not touched' },
+];
+
+let openKey = null;
+let nodesByKey = {};
+
+function nodeRow(n) {
+  const key = `${n.host}:${n.port}`;
+  let badge = '';
+  if (n.runtime === 'podman') {
+    badge = ` <span class="badge container" title="podman: ${escHtml(n.podman_connection || 'default connection')}">${escHtml(n.container_name)}</span>`;
+  } else if (n.runtime === 'ssh') {
+    badge = ` <span class="badge ssh" title="ssh: ${escHtml(n.ssh_target)}">${escHtml(n.version)}</span>`;
+  } else if (n.managed) {
+    badge = ` <span class="badge">pid ${n.pid}</span>`;
+  } else if (n.unit) {
+    badge = ` <span class="badge" title="Found on the VM; not installed by this app">${escHtml(n.unit)}</span>`;
+  }
+  const r = n.replication;
+  if (r && r.role === 'replica') {
+    badge += ` <span class="badge repl" title="link ${escHtml(r.link)}">replica of ${escHtml(r.upstream)}</span>`;
+  } else if (r && r.replicas.length) {
+    badge += ` <span class="badge repl">master · ${r.replicas.length} replica${r.replicas.length > 1 ? 's' : ''}</span>`;
+  }
+  return `<div class="node-row" data-key="${escHtml(key)}" onclick="toggleDrawer(this.dataset.key)">
+      <div class="dot ${n.alive ? 'up' : 'down'}"></div>
+      <span class="node-label">${escHtml(key)}</span>${badge}
+    </div>`;
+}
+
 async function refreshNodes() {
   const data = await api('GET', '/api/nodes');
+  nodesByKey = Object.fromEntries(data.map(n => [`${n.host}:${n.port}`, n]));
+  if (!data.length && !addNodeOpened) addNodeOpened = $('add-node').open = true;
+  const html = data.length ? data.map(nodeRow).join('') : '<div class="empty-state">No nodes yet.</div>';
   const el = $('node-list');
-  if (!data.length) {
-    if (!addNodeOpened) addNodeOpened = $('add-node').open = true;
-    el.innerHTML = '<div class="empty-state">No nodes yet.</div>';
-    return;
+  if (el.dataset.html !== html) {
+    el.after($('node-drawer'));
+    el.innerHTML = el.dataset.html = html;
   }
-  el.innerHTML = data.map(n => {
-    const label = `${n.host}:${n.port}`;
-    const args = `'${escHtml(n.host)}',${n.port}`;
-    const forgetBtn = `<button class="btn" title="Remove from this list; the node itself is not touched" onclick="forgetNode(${args})">Forget</button>`;
-    const bgsaveBtn = n.alive ? `<button class="btn" title="Save a snapshot now (BGSAVE)" onclick="bgsaveNode(${args})">BGSAVE</button>`
-      + (n.runtime !== 'external' ? ` <button class="btn" title="Delete all but the newest backups" onclick="pruneNode(${args},${n.bgsave_keep})">Prune</button>` : '') : '';
-    let badge = '';
-    let stopBtn = '';
-    if (n.runtime === 'podman') {
-      badge = ` <span class="badge container" title="podman: ${escHtml(n.podman_connection || 'default connection')}">${escHtml(n.container_name)}</span>`;
-      stopBtn = `<button class="btn danger" onclick="stopNode(${args})">Stop</button>`;
-    } else if (n.runtime === 'ssh') {
-      badge = ` <span class="badge ssh" title="ssh: ${escHtml(n.ssh_target)}">${escHtml(n.version)}</span>`;
-      const uninstallBtn = `<button class="btn danger" title="Stop the service and delete it and its data from the VM" onclick="uninstallSsh(${args})">Uninstall</button>`;
-      stopBtn = n.alive
-        ? `<button class="btn danger" onclick="stopNode(${args})">Stop</button> ${uninstallBtn}`
-        : `<button class="btn" onclick="startSsh(${args})">Start</button> ${uninstallBtn} ${forgetBtn}`;
-    } else if (n.managed) {
-      badge = ` <span class="badge">pid ${n.pid}</span>`;
-      stopBtn = `<button class="btn danger" onclick="stopNode(${args})">Stop</button>`;
-    } else {
-      if (n.unit) badge = ` <span class="badge" title="Found on the VM; not installed by this app">${escHtml(n.unit)}</span>`;
-      stopBtn = forgetBtn;
-    }
-    const r = n.replication;
-    if (r && r.role === 'replica') {
-      badge += ` <span class="badge repl" title="link ${escHtml(r.link)}">replica of ${escHtml(r.upstream)}</span>`;
-    } else if (r && r.replicas.length) {
-      badge += ` <span class="badge repl">master · ${r.replicas.length} replica${r.replicas.length > 1 ? 's' : ''}</span>`;
-    }
-    return `<div class="node-row">
-      <div class="dot ${n.alive ? 'up' : 'down'}"></div>
-      <span class="node-label" style="cursor:pointer" onclick="toggleInfo('${n.host}',${n.port})">${label}</span>
-      ${badge}
-      ${bgsaveBtn}
-      ${stopBtn}
-    </div>
-    <div id="info-${n.host}-${n.port}" class="node-info-popup"></div>`;
-  }).join('');
+  renderDrawer();
   fillNodeSelects(data);
 }
 
-function fillNodeSelects(data) {
-  const options = data.map(n => `${n.host}:${n.port}`).map(a => `<option>${escHtml(a)}</option>`).join('');
-  document.querySelectorAll('.node-select').forEach(s => {
-    if (s.dataset.options === options) return;  // rebuilding would close an open dropdown
-    const kept = s.value;
-    s.innerHTML = s.dataset.options = options;
-    if (kept) s.value = kept;
+function renderDrawer() {
+  const drawer = $('node-drawer'), n = nodesByKey[openKey];
+  if (!n) openKey = null;
+  let row = null;
+  document.querySelectorAll('.node-row').forEach(r => {
+    r.classList.toggle('open', r.dataset.key === openKey);
+    if (r.dataset.key === openKey) row = r;
   });
+  drawer.hidden = !row;
+  if (!row) return;
+  const actions = ACTIONS.map((a, i) => a.when(n) ? `<button class="btn${a.danger ? ' danger' : ''}"
+    ${a.title ? `title="${a.title}"` : ''} onclick="ACTIONS[${i}].run(nodesByKey[openKey])">${a.label}</button>` : '').join('');
+  const el = $('drawer-actions');
+  if (el.dataset.html !== actions) el.innerHTML = el.dataset.html = actions;
+  $('drawer-repl').hidden = !n.alive;
+  // re-inserting would blur inputs and close selects
+  if (row.nextElementSibling !== drawer) row.after(drawer);
+}
+
+function toggleDrawer(key) {
+  openKey = openKey === key ? null : key;
+  $('rp-addr').value = '';
+  renderDrawer();
+  if (!openKey) return;
+  fillNodeSelects(Object.values(nodesByKey));
+  loadInfo(key);
+}
+
+async function loadInfo(key) {
+  const [host, port] = splitAddr(key);
+  const link = ` <a href="/node/${encodeURIComponent(host)}/${port}" target="_blank">Details ↗</a>`;
+  const el = $('drawer-info');
+  el.innerHTML = 'Loading…' + link;
+  const d = await api('GET', `/api/nodes/${host}/${port}/info`);
+  if (openKey !== key) return;
+  const text = d.error ? `Error: ${d.error}` : Object.entries(d).map(([k,v]) => `${k}: ${v}`).join('  |  ');
+  el.innerHTML = escHtml(text) + link;
+}
+
+function fillNodeSelects(data) {
+  const options = data.map(n => `${n.host}:${n.port}`).filter(a => a !== openKey).map(a => `<option>${escHtml(a)}</option>`).join('');
+  const s = $('rp-upstream');
+  if (s.dataset.options === options) return;  // rebuilding would close an open dropdown
+  const kept = s.value;
+  s.innerHTML = s.dataset.options = options;
+  s.value = kept;
+  if (s.selectedIndex < 0) s.selectedIndex = 0;
 }
 
 function splitAddr(a) {
@@ -1584,7 +1617,7 @@ function splitAddr(a) {
 }
 
 async function replicate() {
-  const [host, port] = splitAddr($('rp-replica').value);
+  const [host, port] = splitAddr(openKey);
   const [upstream_host, upstream_port] = splitAddr($('rp-upstream').value);
   const upstream_address = $('rp-addr').value.trim();
   if (!confirm(`Make ${host}:${port} a replica of ${upstream_host}:${upstream_port}? Its current data will be replaced.`)) return;
@@ -1642,22 +1675,11 @@ async function readdressHost() {
   }
 }
 
-async function promote() {
-  const [host, port] = splitAddr($('pr-node').value);
+async function promote(host, port) {
   log(`Promoting ${host}:${port} to master…`);
   const d = await api('POST', '/api/replication/promote', { host, port });
   log(d.ok ? `${host}:${port} is now a master.` : `Failed: ${d.error}`, d.ok);
   refreshNodes();
-}
-
-async function toggleInfo(host, port) {
-  const el = $(`info-${host}-${port}`);
-  if (el.style.display === 'block') { el.style.display = 'none'; return; }
-  el.style.display = 'block';
-  el.textContent = 'Loading…';
-  const d = await api('GET', `/api/nodes/${host}/${port}/info`);
-  if (d.error) { el.textContent = `Error: ${d.error}`; return; }
-  el.textContent = Object.entries(d).map(([k,v]) => `${k}: ${v}`).join('  |  ');
 }
 
 async function refreshTopology() {

@@ -69,9 +69,9 @@ Click a node's metrics card to open a new tab with a broader set of metrics for 
 
 ## replication
 
-The "Replication" section sets up master-replica replication between nodes in the node list:
-- **Replicate**: pick a replica and the node to replicate from. The replica discards its own data and copies the upstream's. The upstream can be a master, or a replica started with "Cascading replication" to form a chain (A → B → C).
-- **Promote**: stops a replica from replicating and makes it a master again; it keeps the data it has.
+Click a node in the node list to open its drawer. The drawer shows the node's `INFO` summary, a link to its detail page, the actions that apply to it (BGSAVE, Prune, Promote, Start, Stop, Uninstall, Forget), and, for a running node, the replication controls:
+- **Replicate**: pick the node to replicate from. The replica discards its own data and copies the upstream's. The upstream can be a master, or a replica started with "Cascading replication" to form a chain (A → B → C).
+- **Promote**: shown on a replica. Stops it replicating and makes it a master again; it keeps the data it has.
 
 "Cascading replication", under "Advanced" in "＋ Add node", adds `--experimental_cascaded_partial_sync=true`, which Dragonfly requires on any replica that other nodes replicate from. The flag is experimental. It is set at startup, so a node needs it before it can serve as a middle link in a chain.
 
