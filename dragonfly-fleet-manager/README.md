@@ -101,12 +101,14 @@ The "Kubernetes →" link in the page header opens a separate page that lists th
 
 Each instance shows its namespace, phase, ready pods out of `spec.replicas` (one master plus replicas), image, and the client Service address. Click an instance to see its pods with their role, readiness, IP and Kubernetes node. If a context cannot be read, its section shows the error and the other contexts still load.
 
+Each pod also shows live metrics: memory used, ops/sec, CPU and clients, with sparklines. "Details ↗" opens the same detail page as a node in the node list. The app reaches each pod with `kubectl port-forward` to the Dragonfly admin port 9999, which the operator runs without TLS. The forward goes through the cluster's API server, so the context's connection badge applies to it too. If a forward drops or the pod is recreated, the app restarts the forward and keeps the pod's 5-minute history. The pod shows an amber "reconnecting" badge until the forward is back. If the instance sets `spec.authentication.passwordFromSecret`, the app reads the password from that Secret and keeps it in memory only. It never writes it to disk or to the log.
+
 The page needs:
 - `kubectl` on the `PATH` of the machine running this app
 - a context in your kubeconfig that can read `dragonflies` and `pods`
 - the dragonfly-operator installed in that cluster
 
-The page is read-only for now. Operator instances never appear in the node list: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it.
+The page is read-only. Operator pods never appear in the node list or in `nodes.json`: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it.
 
 ## License
 

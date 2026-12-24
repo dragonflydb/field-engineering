@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Dragonfly Fleet Manager — Bottle web UI"""
 
+import atexit
 import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -43,6 +45,8 @@ alive = {}  # (host, port) -> bool, refreshed in the background by poll_nodes()
 last_info = {}  # (host, port) -> INFO from the latest poll, for nodes that answered
 history = {}  # (host, port) -> deque of {metric name: value}, newest last
 pruned = {}  # (host, port) -> {file, time, output or error}
+# operator pod key -> forwarded addr, password and forward state
+k8s_targets = {}
 POLL_SECONDS = 5
 HISTORY_LEN = 60  # 5 minutes of samples
 
@@ -78,6 +82,12 @@ def node_key(n):
 
 def find_node(key):
     return next((n for n in nodes if node_key(n) == key), None)
+
+
+def find_target(key):
+    """A listed node, or an operator pod reached through its port-forward."""
+    t = k8s_targets.get(key)
+    return find_node(key) or (t and {"host": key[0], "port": key[1], "runtime": "k8s", **t})
 
 
 nodes = load_nodes()
@@ -151,9 +161,12 @@ def run_job(cmd, stdin_text, on_success=None):
 
 
 def connect(host, port, timeout):
-    n = find_node((host, int(port)))
+    n = find_target((host, int(port))) or {}
+    addr = n.get("addr", (host, int(port)))
+    if addr is None:
+        raise ConnectionError(f"{host}: port-forward is not up")
     # redis-py retries by default, which turns one unreachable host into a ~15s stall
-    return redis.Redis(host=host, port=int(port), password=n.get("password") if n else None,
+    return redis.Redis(host=addr[0], port=addr[1], password=n.get("password"),
                        socket_connect_timeout=timeout, socket_timeout=timeout, decode_responses=True,
                        retry=Retry(NoBackoff(), 0))
 
@@ -402,7 +415,7 @@ def poll_nodes():
     previous = {}  # (host, port) -> (time, INFO)
     with ThreadPoolExecutor(max_workers=32) as pool:
         while True:
-            keys = [node_key(n) for n in nodes]
+            keys = [node_key(n) for n in nodes] + list(k8s_targets)
             infos = dict(zip(keys, pool.map(probe, keys)))
             now = time.time()
             alive = {k: info is not None for k, info in infos.items()}
@@ -494,7 +507,7 @@ def persistence(n):
             "error": info.get("last_error") or "", "changes": info.get("rdb_changes_since_last_success_save"),
             "saving": bool(info.get("saving")), "percent": info.get("current_snapshot_perc"),
             "dir": config.get("dir"), "cron": config.get("snapshot_cron"),
-            "keep": n.get("bgsave_keep", DEFAULT_KEEP), "prune": pruned.get(node_key(n))}
+            "keep": n.get("bgsave_keep", DEFAULT_KEEP), "prune": pruned.get(node_key(n)), "runtime": n["runtime"]}
 
 
 def offset_trend(offsets):
@@ -1073,9 +1086,9 @@ def api_metrics():
 @app.route("/api/nodes/<host>/<port:int>/metrics", method="GET")
 def api_node_metrics(host, port):
     response.content_type = "application/json"
-    n = find_node((host, port))
+    n = find_target((host, port))
     if not n:
-        return json.dumps({"error": f"{host}:{port} is not in the node list"})
+        return json.dumps({"error": f"{host}:{port} is not in the node list or a watched Kubernetes pod"})
     return json.dumps({"metrics": metric_defs(ALL_METRICS), "node": node_metrics(n, ALL_METRICS),
                        "replication": replication(n), "persistence": persistence(n)})
 
@@ -1146,15 +1159,101 @@ def scope_status(scope, servers):
         return {**status, "error": str(e), "instances": []}
 
 
+ADMIN_PORT = 9999  # the operator's own pod port; never has TLS
+POD_METRICS = {name: METRICS[name] for name in ("memory_pct", "ops_per_sec", "cpu_pct", "connected_clients")}
+k8s_view = []  # scope statuses from the latest k8s_loop tick
+k8s_wake = threading.Event()
+forwards = {}  # pod key -> k8s.Forward, owned by k8s_loop
+forwards_lock = threading.Lock()
+
+
+def scope_id(scope):
+    return scope["context"], scope["namespace"]
+
+
+def pod_key(context, namespace, pod):
+    return f"{pod}.{namespace}.{re.sub(r'[^A-Za-z0-9.-]', '-', context)}", ADMIN_PORT
+
+
+def password(context, namespace, ref):
+    try:
+        return k8s.secret(context, namespace, ref) if ref else None
+    except (RuntimeError, KeyError, ValueError):
+        return None  # --admin_nopass pods still answer without AUTH
+
+
+def reconcile(desired):
+    """Converge forwards on the desired pods and return their targets."""
+    with forwards_lock:
+        for key in set(forwards) - set(desired):
+            forwards.pop(key).stop()
+        targets = {}
+        for key, pod in desired.items():
+            f = forwards.get(key)
+            # a new uid means the pod was recreated; the old forward is dead
+            if not f or f.broken() or f.uid != pod["uid"]:
+                if f:
+                    f.stop()
+                f = forwards[key] = k8s.Forward(pod["context"], pod["namespace"], pod["pod"], pod["uid"],
+                                                ADMIN_PORT, f.restarts + 1 if f else 0)
+            state = "up" if f.port else "reconnecting" if f.restarts else "connecting"
+            targets[key] = {**pod, "addr": ("127.0.0.1", f.port) if f.port else None,
+                            "state": state, "restarts": f.restarts}
+        return targets
+
+
+@atexit.register
+def stop_forwards():
+    forwards_lock.acquire()  # never released: k8s_loop must not start more
+    for f in forwards.values():
+        f.stop()
+
+
+def k8s_loop():
+    global k8s_view, k8s_targets
+    good = {}  # scope id -> last status without an error
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while True:
+            try:
+                servers = k8s.servers()
+            except RuntimeError:
+                servers = {}  # each scope still reports its own kubectl error
+            view = list(pool.map(lambda s: scope_status(s, servers), list(k8s_scopes)))
+            # a failed listing keeps its last pods forwarded
+            good = {scope_id(s): s if not s["error"] else good.get(scope_id(s), s) for s in view}
+            desired = {}
+            for scope in good.values():
+                for i in scope["instances"]:
+                    secret = password(scope["context"], i["namespace"], i["auth"])
+                    for p in i["pods"]:
+                        desired[pod_key(scope["context"], i["namespace"], p["name"])] = {
+                            "context": scope["context"], "namespace": i["namespace"], "instance": i["name"],
+                            "pod": p["name"], "uid": p["uid"], "password": secret}
+            k8s_targets = reconcile(desired)
+            k8s_view = view
+            k8s_wake.wait(POLL_SECONDS)
+            k8s_wake.clear()
+
+
+def pod_status(context, namespace, p):
+    key = pod_key(context, namespace, p["name"])
+    t = k8s_targets.get(key) or {"state": "connecting", "restarts": 0}
+    n = find_target(key) or {"host": key[0], "port": ADMIN_PORT, "runtime": "k8s", "addr": None}
+    return {**p, "key": key[0], "state": t["state"], "restarts": t["restarts"], "metrics": node_metrics(n, POD_METRICS)}
+
+
 @app.route("/api/k8s", method="GET")
 def api_k8s():
     response.content_type = "application/json"
-    try:
-        servers = k8s.servers()
-    except RuntimeError:
-        servers = {}  # each scope still reports its own kubectl error
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        return json.dumps(list(pool.map(lambda s: scope_status(s, servers), k8s_scopes)))
+    view = {scope_id(s): s for s in k8s_view}
+    scopes = []
+    for scope in list(k8s_scopes):
+        status = view.get(scope_id(scope)) or {**scope, "server": None, "link": None, "error": None,
+                                                "instances": [], "loading": True}
+        instances = [{**i, "pods": [pod_status(status["context"], i["namespace"], p) for p in i["pods"]]}
+                     for i in status["instances"]]
+        scopes.append({**status, "instances": instances})
+    return json.dumps({"metrics": metric_defs(POD_METRICS), "scopes": scopes})
 
 
 @app.route("/api/k8s/scopes/add", method="POST")
@@ -1166,6 +1265,7 @@ def api_k8s_add_scope():
     if scope not in k8s_scopes:
         k8s_scopes.append(scope)
         save_scopes()
+        k8s_wake.set()
     return json.dumps({"ok": True})
 
 
@@ -1175,6 +1275,7 @@ def api_k8s_remove_scope():
     scope = read_scope()
     k8s_scopes[:] = [s for s in k8s_scopes if s != scope]
     save_scopes()
+    k8s_wake.set()
     return json.dumps({"ok": True})
 
 
@@ -1416,9 +1517,11 @@ function persistenceHtml(p) {
     ['Last BGSAVE status', p.status],
     ['Schedule (snapshot_cron)', p.cron || 'none'],
     ['Directory', p.dir || '(working directory)'],
-    ['Pruning', p.cron ? `after each save, keeping ${p.keep}` : 'manual only (no schedule)'],
-    ['Last prune', p.prune && p.prune.time
-      ? `${new Date(p.prune.time * 1000).toLocaleString()}: ${p.prune.error || p.prune.output}` : '–'],
+    ...(p.runtime === 'k8s' ? [] : [
+      ['Pruning', p.cron ? `after each save, keeping ${p.keep}` : 'manual only (no schedule)'],
+      ['Last prune', p.prune && p.prune.time
+        ? `${new Date(p.prune.time * 1000).toLocaleString()}: ${p.prune.error || p.prune.output}` : '–'],
+    ]),
   ];
   return `<table><tbody>${rows.map(([k, v]) =>
     `<tr><td style="color:#8b949e;width:220px">${k}</td><td>${escHtml(v)}</td></tr>`).join('')}</tbody></table>`
@@ -2076,6 +2179,9 @@ K8S_HTML = """<!DOCTYPE html>
   .badge.bad { background: #3d1a1a; color: #f85149; }
   .scope-head .sub { color: #8b949e; font-size: 12px; font-weight: normal; margin-left: 8px; }
   .node-row .sub { color: #8b949e; font-size: 12px; font-family: monospace; }
+  .metric-cards { margin-top: 0; }
+  .metric-card-head a { margin-left: auto; color: #58a6ff; font-family: system-ui, sans-serif; font-size: 12px; text-decoration: none; }
+  .pod-sub { color: #8b949e; font-size: 11px; font-family: monospace; margin: -4px 0 8px; }
 </style>
 </head>
 <body>
@@ -2088,23 +2194,43 @@ K8S_HTML = """<!DOCTYPE html>
     <button class="btn primary" onclick="addScope()">Add</button>
     <span id="k-msg" style="font-size:12px;color:#f85149;padding-bottom:6px"></span>
   </div>
-  <div style="margin-top:8px;font-size:11px;color:#8b949e">Lists instances of the dragonfly-operator's Dragonfly resource. Read-only: the operator owns these pods.</div>
+  <div style="margin-top:8px;font-size:11px;color:#8b949e">Lists instances of the dragonfly-operator's Dragonfly resource, with live metrics through kubectl port-forward. Read-only: the operator owns these pods.</div>
 </div>
 <div id="scopes"><div class="section empty-state">Loading…</div></div>
 <script>
 """ + PAGE_JS + """
 const PHASE_BADGE = { Ready: 'ready', RollingUpdate: 'busy', Configuring: 'busy', NotReady: 'bad' };
+const VIA = 'Forwards travel through the kube API server to admin port 9999.';
 let openKey = null;
 let lastData = [];
+let metricDefs = [];
+
+function forwardBadge(p) {
+  if (p.state === 'up') return '';
+  if (p.state === 'reconnecting')
+    return `<span class="badge warn" title="${escHtml(`port-forward dropped ${p.restarts} time${p.restarts === 1 ? '' : 's'}; restarting. ${VIA}`)}">reconnecting</span>`;
+  return `<span class="badge" title="${escHtml(`Starting kubectl port-forward. ${VIA}`)}">connecting</span>`;
+}
+
+function podCard(p) {
+  const n = p.metrics;
+  const detail = `/node/${encodeURIComponent(p.key)}/9999`;
+  return `<div class="metric-card ${n.alive ? '' : 'down'} ${n.warnings.length ? 'warn' : ''}">
+    <div class="metric-card-head"><div class="dot ${n.alive ? 'up' : 'down'}"></div>${escHtml(p.name)}
+      <span class="badge ${p.role === 'master' ? 'primary' : ''}">${escHtml(p.role || 'awaiting role')}</span>${forwardBadge(p)}
+      <a href="${detail}" target="_blank">Details ↗</a></div>
+    <div class="pod-sub">${p.ready ? 'ready' : 'not ready'} · ${escHtml(p.ip || 'no IP')} · ${escHtml(p.node || 'unscheduled')}</div>
+    <div class="tiles">${tiles(metricDefs, n)}</div>
+  </div>`;
+}
 
 function instanceRow(scope, i) {
   const key = [scope.context, scope.namespace, i.namespace, i.name].join('/');
   const open = key === openKey;
   const tag = i.image ? i.image.split('/').pop() : 'operator default image';
   const replicas = Math.max((i.replicas ?? 1) - 1, 0);
-  const pods = i.pods.length ? `<table><thead><tr><th>Pod</th><th>Role</th><th>Ready</th><th>IP</th><th>Node</th></tr></thead><tbody>${
-    i.pods.map(p => `<tr><td>${escHtml(p.name)}</td><td>${escHtml(p.role || '–')}</td><td>${p.ready ? 'yes' : 'no'}</td><td>${escHtml(p.ip || '–')}</td><td>${escHtml(p.node || '–')}</td></tr>`).join('')
-    }</tbody></table>` : '<div class="empty-state">No pods found for this instance.</div>';
+  const pods = i.pods.length ? `<div class="metric-cards">${i.pods.map(podCard).join('')}</div>`
+    : '<div class="empty-state">No pods found for this instance.</div>';
   return `<div class="node-row${open ? ' open' : ''}" data-key="${escHtml(key)}" onclick="toggle(this.dataset.key)">
       <div class="dot ${i.phase === 'Ready' ? 'up' : 'down'}"></div>
       <span class="node-label">${escHtml(i.name)}</span>
@@ -2117,7 +2243,7 @@ function instanceRow(scope, i) {
 
 function scopeSection(scope) {
   const label = `${scope.context} / ${scope.namespace === '*' ? 'all namespaces' : scope.namespace}`;
-  const body = scope.error ? '' : scope.instances.length
+  const body = scope.error ? '' : scope.loading ? '<div class="empty-state">Loading…</div>' : scope.instances.length
     ? scope.instances.map(i => instanceRow(scope, i)).join('')
     : '<div class="empty-state">No Dragonfly instances.</div>';
   return `<div class="section">
@@ -2142,7 +2268,9 @@ function toggle(key) {
 }
 
 async function refresh() {
-  lastData = await api('GET', '/api/k8s');
+  const d = await api('GET', '/api/k8s');
+  lastData = d.scopes;
+  metricDefs = d.metrics;
   render();
 }
 
@@ -2177,5 +2305,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--bottle_listen_port", type=int, default=8080)
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so atexit stops the port-forwards
     threading.Thread(target=poll_nodes, daemon=True).start()
+    threading.Thread(target=k8s_loop, daemon=True).start()
     run(app, host="localhost", port=args.bottle_listen_port, debug=True)
