@@ -91,6 +91,19 @@ A replica's offset (`slave_repl_offset`) counts the writes it has applied, so it
 
 A restarted replica resumes at its upstream's offset and resets its reconnect counts, so its "Uptime" tile is the place to spot a replica restart. On a master, the offset tiles show "–" because masters do not report an offset.
 
+## Kubernetes (dragonfly-operator)
+
+The "Kubernetes →" link in the page header opens a separate page that lists the Dragonfly instances managed by the [dragonfly-operator](https://github.com/dragonflydb/dragonfly-operator), that is, the resources of kind `Dragonfly` (`dragonflies.dragonflydb.io`). Pick a kube context, optionally a namespace (blank means all namespaces), and click "Add". The app saves the watched contexts to `k8s.json` and refreshes them every 5 seconds.
+
+Each instance shows its namespace, phase, ready pods out of `spec.replicas` (one master plus replicas), image, and the client Service address. Click an instance to see its pods with their role, readiness, IP and Kubernetes node. If a context cannot be read, its section shows the error and the other contexts still load.
+
+The page needs:
+- `kubectl` on the `PATH` of the machine running this app
+- a context in your kubeconfig that can read `dragonflies` and `pods`
+- the dragonfly-operator installed in that cluster
+
+The page is read-only for now. Operator instances never appear in the node list: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it.
+
 ## License
 
 This project is licensed under the Apache License 2.0. See [`LICENSE`](LICENSE).

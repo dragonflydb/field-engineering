@@ -1,5 +1,6 @@
 # runtime state written by the app
 nodes.json
+k8s.json
 thresholds.json
 # downloaded on first cluster action
 cluster_mgr.py

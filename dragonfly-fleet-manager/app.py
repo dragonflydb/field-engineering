@@ -18,6 +18,7 @@ from redis.backoff import NoBackoff
 from redis.retry import Retry
 from bottle import Bottle, request, response, run
 
+import k8s
 import remote
 
 app = Bottle()
@@ -44,6 +45,7 @@ HISTORY_LEN = 60  # 5 minutes of samples
 
 NODES_FILE = "nodes.json"
 THRESHOLDS_FILE = "thresholds.json"
+K8S_FILE = "k8s.json"
 CLUSTER_MGR = "cluster_mgr.py"
 CLUSTER_MGR_URL = "https://github.com/dragonflydb/dragonfly/raw/main/tools/cluster_mgr.py"
 
@@ -1058,12 +1060,84 @@ def api_set_thresholds():
     return json.dumps({"ok": True, "thresholds": thresholds})
 
 
+# Not in nodes: node actions would fight the operator
+def load_scopes():
+    try:
+        with open(K8S_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+
+k8s_scopes = load_scopes()
+
+
+def read_scope():
+    data = request.json or {}
+    return {"context": data.get("context", "").strip(), "namespace": data.get("namespace", "").strip()}
+
+
+def save_scopes():
+    with open(K8S_FILE, "w") as f:
+        json.dump(k8s_scopes, f)
+
+
+@app.route("/k8s")
+def k8s_page():
+    return K8S_HTML
+
+
+@app.route("/api/k8s/contexts", method="GET")
+def api_k8s_contexts():
+    response.content_type = "application/json"
+    try:
+        return json.dumps({"ok": True, "contexts": k8s.contexts()})
+    except RuntimeError as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+
+def scope_status(scope):
+    try:
+        return {**scope, "error": None, "instances": k8s.instances(scope)}
+    except RuntimeError as e:
+        return {**scope, "error": str(e), "instances": []}
+
+
+@app.route("/api/k8s", method="GET")
+def api_k8s():
+    response.content_type = "application/json"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return json.dumps(list(pool.map(scope_status, k8s_scopes)))
+
+
+@app.route("/api/k8s/scopes/add", method="POST")
+def api_k8s_add_scope():
+    response.content_type = "application/json"
+    scope = read_scope()
+    if not scope["context"]:
+        return json.dumps({"ok": False, "error": "pick a kube context"})
+    if scope not in k8s_scopes:
+        k8s_scopes.append(scope)
+        save_scopes()
+    return json.dumps({"ok": True})
+
+
+@app.route("/api/k8s/scopes/remove", method="POST")
+def api_k8s_remove_scope():
+    response.content_type = "application/json"
+    scope = read_scope()
+    k8s_scopes[:] = [s for s in k8s_scopes if s != scope]
+    save_scopes()
+    return json.dumps({"ok": True})
+
+
 # ── Dashboard HTML ──────────────────────────────────────────────────────────────
 
 PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: system-ui, sans-serif; font-size: 14px; background: #0d1117; color: #e6edf3; }
   h1 { padding: 16px 24px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 18px; }
   h1 span { color: #58a6ff; }
+  h1 a.nav { font-size: 12px; font-weight: normal; color: #58a6ff; margin-left: 12px; text-decoration: none; }
   h1 .fleet-stat { float: right; font-size: 12px; font-weight: normal; color: #8b949e; line-height: 22px; letter-spacing: .08em; }
   h1 .fleet-stat b { color: #e6edf3; font-size: 16px; letter-spacing: 0; margin-left: 6px; font-variant-numeric: tabular-nums; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #8b949e; margin-bottom: 12px; }
@@ -1349,7 +1423,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </head>
 <body>
 
-<h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span>
+<h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span><a class="nav" href="/k8s">Kubernetes →</a>
   <span id="fleet-cpu" class="fleet-stat" title="FLEET: sum of configured Dragonfly threads over all known instances, reachable or not. ACTIVE: sum of V-CPU Count over the instances answering right now"></span></h1>
 
 <div class="layout">
@@ -1921,6 +1995,115 @@ refreshMetrics();
 setInterval(refreshNodes, 5000);
 setInterval(refreshTopology, 5000);
 setInterval(refreshMetrics, 5000);
+</script>
+</body>
+</html>"""
+
+
+K8S_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dragonfly on Kubernetes</title>
+<style>
+""" + PAGE_CSS + """  .section { max-width: 1100px; }
+  .scope-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+  .scope-head h2 { margin: 0; flex: 1; text-transform: none; letter-spacing: 0; font-family: monospace; color: #e6edf3; }
+  .scope-error { margin-bottom: 10px; padding: 8px 10px; border: 1px solid #f85149; border-radius: 6px; color: #f85149; font-size: 13px; }
+  .badge.ready { background: #1f3d2a; color: #3fb950; }
+  .badge.busy { background: #3d2f1f; color: #d29922; }
+  .badge.bad { background: #3d1a1a; color: #f85149; }
+  .node-row .sub { color: #8b949e; font-size: 12px; font-family: monospace; }
+</style>
+</head>
+<body>
+<h1>Dragonfly on Kubernetes &nbsp;<span>&#x25C6;</span><a class="nav" href="/">← Fleet</a></h1>
+<div class="section">
+  <h2>Watch a context</h2>
+  <div class="form-row">
+    <div class="field"><label>Context</label><select id="k-context"></select></div>
+    <div class="field"><label>Namespace</label><input id="k-ns" placeholder="all namespaces" style="width:180px"></div>
+    <button class="btn primary" onclick="addScope()">Add</button>
+    <span id="k-msg" style="font-size:12px;color:#f85149;padding-bottom:6px"></span>
+  </div>
+  <div style="margin-top:8px;font-size:11px;color:#8b949e">Lists instances of the dragonfly-operator's Dragonfly resource. Read-only: the operator owns these pods.</div>
+</div>
+<div id="scopes"><div class="section empty-state">Loading…</div></div>
+<script>
+""" + PAGE_JS + """
+const PHASE_BADGE = { Ready: 'ready', RollingUpdate: 'busy', Configuring: 'busy', NotReady: 'bad' };
+let openKey = null;
+let lastData = [];
+
+function instanceRow(scope, i) {
+  const key = [scope.context, scope.namespace, i.namespace, i.name].join('/');
+  const open = key === openKey;
+  const tag = i.image ? i.image.split('/').pop() : 'operator default image';
+  const replicas = Math.max((i.replicas ?? 1) - 1, 0);
+  const pods = i.pods.length ? `<table><thead><tr><th>Pod</th><th>Role</th><th>Ready</th><th>IP</th><th>Node</th></tr></thead><tbody>${
+    i.pods.map(p => `<tr><td>${escHtml(p.name)}</td><td>${escHtml(p.role || '–')}</td><td>${p.ready ? 'yes' : 'no'}</td><td>${escHtml(p.ip || '–')}</td><td>${escHtml(p.node || '–')}</td></tr>`).join('')
+    }</tbody></table>` : '<div class="empty-state">No pods found for this instance.</div>';
+  return `<div class="node-row${open ? ' open' : ''}" data-key="${escHtml(key)}" onclick="toggle(this.dataset.key)">
+      <div class="dot ${i.phase === 'Ready' ? 'up' : 'down'}"></div>
+      <span class="node-label">${escHtml(i.name)}</span>
+      <span class="badge">${escHtml(i.namespace)}</span>
+      <span class="badge ${PHASE_BADGE[i.phase] || ''}">${escHtml(i.phase || 'no status')}</span>
+      <span class="badge">${i.ready}/${i.replicas ?? '?'} pods ready · 1 master + ${replicas} replica${replicas === 1 ? '' : 's'}</span>
+      <span class="sub" style="flex-basis:100%">${escHtml(tag)} · ${escHtml(i.service)}</span>
+    </div>${open ? `<div class="node-drawer">${pods}</div>` : ''}`;
+}
+
+function scopeSection(scope) {
+  const label = `${scope.context} / ${scope.namespace || 'all namespaces'}`;
+  const body = scope.error ? '' : scope.instances.length
+    ? scope.instances.map(i => instanceRow(scope, i)).join('')
+    : '<div class="empty-state">No Dragonfly instances.</div>';
+  return `<div class="section">
+    <div class="scope-head"><h2>${escHtml(label)}</h2>
+      <button class="btn danger" data-context="${escHtml(scope.context)}" data-ns="${escHtml(scope.namespace)}"
+        onclick="removeScope(this.dataset.context, this.dataset.ns)">Remove</button></div>
+    ${scope.error ? `<div class="scope-error">${escHtml(scope.error)}</div>` : ''}${body}
+  </div>`;
+}
+
+function render() {
+  const html = lastData.length ? lastData.map(scopeSection).join('')
+    : '<div class="section empty-state">No contexts watched yet. Add one above.</div>';
+  const el = $('scopes');
+  if (el.dataset.html !== html) el.innerHTML = el.dataset.html = html;
+}
+
+function toggle(key) {
+  openKey = openKey === key ? null : key;
+  render();
+}
+
+async function refresh() {
+  lastData = await api('GET', '/api/k8s');
+  render();
+}
+
+async function loadContexts() {
+  const d = await api('GET', '/api/k8s/contexts');
+  if (!d.ok) { $('k-msg').textContent = d.error; return; }
+  $('k-context').innerHTML = d.contexts.map(c => `<option>${escHtml(c)}</option>`).join('');
+  if (!d.contexts.length) $('k-msg').textContent = 'No contexts in your kubeconfig.';
+}
+
+async function addScope() {
+  const d = await api('POST', '/api/k8s/scopes/add', { context: $('k-context').value, namespace: $('k-ns').value.trim() });
+  $('k-msg').textContent = d.ok ? '' : d.error;
+  refresh();
+}
+
+async function removeScope(context, namespace) {
+  await api('POST', '/api/k8s/scopes/remove', { context, namespace });
+  refresh();
+}
+
+loadContexts();
+refresh();
+setInterval(refresh, 5000);
 </script>
 </body>
 </html>"""

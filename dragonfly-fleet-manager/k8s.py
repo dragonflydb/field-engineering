@@ -1,0 +1,57 @@
+"""Read dragonfly-operator instances (CRD dragonflies.dragonflydb.io) through the local kubectl and kubeconfig."""
+
+import json
+import subprocess
+
+TIMEOUT = 10
+
+
+def kubectl(*args):
+    try:
+        r = subprocess.run(["kubectl", *args], capture_output=True, text=True, timeout=TIMEOUT)
+    except FileNotFoundError:
+        raise RuntimeError("kubectl not found in $PATH")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"kubectl timed out after {TIMEOUT}s")
+    if r.returncode != 0:
+        err = r.stderr.strip() or f"kubectl exited {r.returncode}"
+        if 'resource type "dragonflies"' in err:
+            raise RuntimeError("Dragonfly operator CRD not installed")
+        raise RuntimeError(err)
+    return r.stdout
+
+
+def contexts():
+    return kubectl("config", "get-contexts", "-o", "name").split()
+
+
+def get(scope, *args):
+    where = ["-n", scope["namespace"]] if scope["namespace"] else ["-A"]
+    return json.loads(kubectl("--context", scope["context"], *where, "get", *args, "-o", "json"))["items"]
+
+
+def pod_ready(pod):
+    return any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))
+
+
+def instances(scope):
+    dragonflies = get(scope, "dragonflies")
+    pods = {}  # (namespace, dragonfly name) -> [pod]
+    for p in get(scope, "pods", "-l", "app.kubernetes.io/name=dragonfly"):
+        meta = p["metadata"]
+        pods.setdefault((meta["namespace"], meta["labels"].get("app")), []).append({
+            "name": meta["name"], "role": meta["labels"].get("role"), "ready": pod_ready(p),
+            "ip": p["status"].get("podIP"), "node": p["spec"].get("nodeName"),
+        })
+    result = []
+    for df in dragonflies:
+        ns, name, spec = df["metadata"]["namespace"], df["metadata"]["name"], df["spec"]
+        members = sorted(pods.get((ns, name), []), key=lambda p: p["name"])
+        service = (spec.get("serviceSpec") or {}).get("name") or name
+        result.append({
+            "namespace": ns, "name": name, "phase": df.get("status", {}).get("phase"),
+            "replicas": spec.get("replicas"), "ready": sum(p["ready"] for p in members),
+            "image": spec.get("image"), "service": f"{service}.{ns}.svc.cluster.local:6379",
+            "master": next((p["name"] for p in members if p["role"] == "master"), None), "pods": members,
+        })
+    return sorted(result, key=lambda i: (i["namespace"], i["name"]))
