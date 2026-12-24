@@ -2216,7 +2216,9 @@ async function refreshMetrics() {
   const across = (rows, noun) => `<span class="muted">, across ${active(rows).length} of ${rows.length} ${noun}${rows.length === 1 ? '' : 's'}</span>`;
   const line = (label, value) => `<div class="cpu-line"><span>${label}</span><span>${value}</span></div>`;
   const others = d.nodes.map(n => ({...n, cpu_count: n.series.cpu_count.at(-1)}));
-  $('cpu-total').innerHTML = `<span>Total Dragonfly vCPU Usage${usage(others.concat(d.k8s))}</span>`;
+  const fleet = others.concat(d.k8s);
+  $('cpu-total').innerHTML = `<span>Total Dragonfly vCPU Usage:<b>${sum(fleet.map(r => r.threads))}</b>configured
+    <span class="muted">(${sum(active(fleet).map(r => r.cpu_count))} active)</span></span>`;
   $('cpu-k8s').hidden = !d.k8s.length;
   $('cpu-k8s-sum').innerHTML = `<span>K8s Fleet${usage(d.k8s)}${across(d.k8s, 'pod')}</span>`;
   $('cpu-k8s-body').innerHTML = Object.entries(Object.groupBy(d.k8s, r => r.instance))
