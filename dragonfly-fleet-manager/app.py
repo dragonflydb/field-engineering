@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Dragonfly Fleet Manager — Bottle web UI"""
 
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -217,6 +220,42 @@ def bgsave_flags(settings, directory):
 
 def tiered_flags(tiered_gb, directory):
     return [f"--tiered_prefix={directory}/tier", f"--tiered_max_file_size={tiered_gb}G"] if tiered_gb else []
+
+
+LINK_TTL = 60
+links = {}  # (host, port) -> (time, link)
+
+
+def listener(port):
+    try:
+        out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fc"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    return next((line[1:] for line in out.splitlines() if line.startswith("c")), None)
+
+
+def classify(host, port):
+    try:
+        ip = ipaddress.ip_address(socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)[0][4][0])
+    except (OSError, ValueError):
+        return {"kind": "wan", "detail": "unresolved"}
+    if ip.is_loopback:
+        command = listener(port)
+        if command == "ssh":
+            return {"kind": "tunnel", "detail": f"ssh tunnel on :{port}"}
+        return {"kind": "local", "detail": f"{command} on :{port}" if command else "loopback"}
+    if ip.is_private or ip.is_link_local:
+        return {"kind": "lan", "detail": str(ip)}
+    return {"kind": "wan", "detail": str(ip)}
+
+
+def link(host, port):
+    key = (host, int(port))
+    cached = links.get(key)
+    if not cached or time.time() - cached[0] > LINK_TTL:
+        cached = links[key] = (time.time(), classify(host, int(port)))
+    return cached[1]
 
 
 def ping_node(host, port):
@@ -533,6 +572,7 @@ def api_get_nodes():
             "bgsave_keep": n.get("bgsave_keep", DEFAULT_KEEP),
             "replication": replication(n),
             "cluster": bool(info and info.get("cluster_enabled")),
+            "link": link(n["host"], n["port"]),
         })
     return json.dumps(result)
 
@@ -1096,18 +1136,25 @@ def api_k8s_contexts():
         return json.dumps({"ok": False, "error": str(e)})
 
 
-def scope_status(scope):
+def scope_status(scope, servers):
+    server = servers.get(scope["context"])
+    url = urllib.parse.urlsplit(server or "")
+    status = {**scope, "server": server, "link": link(url.hostname, url.port or 443) if url.hostname else None}
     try:
-        return {**scope, "error": None, "instances": k8s.instances(scope)}
+        return {**status, "error": None, "instances": k8s.instances(scope)}
     except RuntimeError as e:
-        return {**scope, "error": str(e), "instances": []}
+        return {**status, "error": str(e), "instances": []}
 
 
 @app.route("/api/k8s", method="GET")
 def api_k8s():
     response.content_type = "application/json"
+    try:
+        servers = k8s.servers()
+    except RuntimeError:
+        servers = {}  # each scope still reports its own kubectl error
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return json.dumps(list(pool.map(scope_status, k8s_scopes)))
+        return json.dumps(list(pool.map(lambda s: scope_status(s, servers), k8s_scopes)))
 
 
 @app.route("/api/k8s/scopes/add", method="POST")
@@ -1168,6 +1215,7 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
   .badge.container { background: #2d1f5c; color: #b48cff; }
   .badge.ssh { background: #1f3d2a; color: #3fb950; }
   .badge.repl { background: #3d2f1f; color: #d29922; }
+  .badge.warn { background: #3d2f1f; color: #d29922; }
   .btn { padding: 5px 12px; border: 1px solid #30363d; border-radius: 6px; cursor: pointer;
           background: #21262d; color: #e6edf3; font-size: 12px; }
   .btn:hover { background: #30363d; }
@@ -1246,6 +1294,18 @@ async function api(method, path, body) {
   if (body) opts.body = JSON.stringify(body);
   const res = await fetch(path, opts);
   return res.json();
+}
+
+const LINKS = {
+  local: null,
+  lan: { label: 'LAN', cls: '', tip: 'Reached over the local network' },
+  wan: { label: 'WAN', cls: 'warn', tip: 'Reached over the internet: expect latency and dropped connections' },
+  tunnel: { label: 'tunnel', cls: 'warn', tip: 'Through an ssh tunnel: metrics stop if the tunnel drops' },
+};
+
+function linkBadge(link) {
+  const l = link && LINKS[link.kind];
+  return l ? ` <span class="badge ${l.cls}" title="${escHtml(l.tip + ' (' + link.detail + ')')}">${l.label}</span>` : '';
 }
 
 function bytes(v) {
@@ -1612,6 +1672,7 @@ function nodeRow(n) {
   } else if (n.unit) {
     badge = ` <span class="badge" title="Found on the VM; not installed by this app">${escHtml(n.unit)}</span>`;
   }
+  badge += linkBadge(n.link);
   const r = n.replication;
   if (r && r.role === 'replica') {
     badge += ` <span class="badge repl" title="link ${escHtml(r.link)}">replica of ${escHtml(r.upstream)}</span>`;
@@ -2013,6 +2074,7 @@ K8S_HTML = """<!DOCTYPE html>
   .badge.ready { background: #1f3d2a; color: #3fb950; }
   .badge.busy { background: #3d2f1f; color: #d29922; }
   .badge.bad { background: #3d1a1a; color: #f85149; }
+  .scope-head .sub { color: #8b949e; font-size: 12px; font-weight: normal; margin-left: 8px; }
   .node-row .sub { color: #8b949e; font-size: 12px; font-family: monospace; }
 </style>
 </head>
@@ -2059,7 +2121,8 @@ function scopeSection(scope) {
     ? scope.instances.map(i => instanceRow(scope, i)).join('')
     : '<div class="empty-state">No Dragonfly instances.</div>';
   return `<div class="section">
-    <div class="scope-head"><h2>${escHtml(label)}</h2>
+    <div class="scope-head"><h2>${escHtml(label)}${linkBadge(scope.link)}
+      <span class="sub">${escHtml(scope.server || 'server unknown')}</span></h2>
       <button class="btn danger" data-context="${escHtml(scope.context)}" data-ns="${escHtml(scope.namespace)}"
         onclick="removeScope(this.dataset.context, this.dataset.ns)">Remove</button></div>
     ${scope.error ? `<div class="scope-error">${escHtml(scope.error)}</div>` : ''}${body}

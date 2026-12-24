@@ -25,6 +25,12 @@ def contexts():
     return kubectl("config", "get-contexts", "-o", "name").split()
 
 
+def servers():
+    config = json.loads(kubectl("config", "view", "-o", "json"))
+    urls = {c["name"]: c["cluster"].get("server") for c in config.get("clusters") or []}
+    return {c["name"]: urls.get(c["context"].get("cluster")) for c in config.get("contexts") or []}
+
+
 def get(scope, *args):
     where = ["-n", scope["namespace"]] if scope["namespace"] else ["-A"]
     return json.loads(kubectl("--context", scope["context"], *where, "get", *args, "-o", "json"))["items"]

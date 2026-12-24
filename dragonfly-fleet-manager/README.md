@@ -91,6 +91,10 @@ A replica's offset (`slave_repl_offset`) counts the writes it has applied, so it
 
 A restarted replica resumes at its upstream's offset and resets its reconnect counts, so its "Uptime" tile is the place to spot a replica restart. On a master, the offset tiles show "–" because masters do not report an offset.
 
+## connection badges
+
+Each node in the node list, and each Kubernetes context's API server, shows how this app reaches it. "LAN" means a private address. An amber "WAN" means a public address, so expect latency and dropped connections. An amber "tunnel" means a loopback port held by an `ssh` process, such as `ssh -L`, so metrics stop when the tunnel drops. Other loopback addresses show no badge. Hover over a badge to see the address or the listening process. The app checks each address once a minute.
+
 ## Kubernetes (dragonfly-operator)
 
 The "Kubernetes →" link in the page header opens a separate page that lists the Dragonfly instances managed by the [dragonfly-operator](https://github.com/dragonflydb/dragonfly-operator), that is, the resources of kind `Dragonfly` (`dragonflies.dragonflydb.io`). Pick a kube context, optionally a namespace (blank means all namespaces), and click "Add". The app saves the watched contexts to `k8s.json` and refreshes them every 5 seconds.
