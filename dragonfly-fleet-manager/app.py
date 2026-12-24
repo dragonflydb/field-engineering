@@ -1086,7 +1086,7 @@ def metric_defs(metrics):
 def api_metrics():
     response.content_type = "application/json"
     return json.dumps({"metrics": metric_defs(METRICS), "nodes": [node_metrics(n, METRICS) for n in nodes],
-                       "k8s": k8s_cpu_rows()})
+                       "pods": k8s_pods(), "k8s": k8s_cpu_rows()})
 
 
 @app.route("/api/nodes/<host>/<port:int>/metrics", method="GET")
@@ -1344,6 +1344,10 @@ def k8s_loop():
             k8s_wake.clear()
 
 
+def instance_label(context, i):
+    return f"{context} / {i['namespace']}/{i['name']}"
+
+
 def k8s_cpu_rows():
     """One row per desired pod, deduplicated across scopes."""
     rows = {}
@@ -1354,7 +1358,7 @@ def k8s_cpu_rows():
                 info = last_info.get(key) if alive.get(key) else None
                 # Dragonfly runs one thread per limit CPU, rounded up
                 threads = math.ceil(i["cpu_limit"]) if i["cpu_limit"] else pod_threads.get(key)
-                rows[key] = {"instance": f"{scope['context']} / {i['namespace']}/{i['name']}", "threads": threads, "alive": info is not None,
+                rows[key] = {"instance": instance_label(scope["context"], i), "threads": threads, "alive": info is not None,
                              "cpu_count": info and info.get("thread_count")}
     return list(rows.values())
 
@@ -1364,6 +1368,19 @@ def pod_status(context, namespace, p):
     t = k8s_targets.get(key) or {"state": "connecting", "restarts": 0}
     n = find_target(key) or {"host": key[0], "port": ADMIN_PORT, "runtime": "k8s", "addr": None}
     return {**p, "key": key[0], "state": t["state"], "restarts": t["restarts"], "metrics": node_metrics(n, METRICS)}
+
+
+def k8s_pods():
+    """Metrics for each watched pod, deduplicated across scopes."""
+    pods = {}
+    for scope in k8s_view:
+        for i in scope["instances"]:
+            for p in i["pods"]:
+                s = pod_status(scope["context"], i["namespace"], p)
+                pods[s["key"]] = {**s["metrics"], "name": p["name"], "role": p["role"],
+                                  "instance": instance_label(scope["context"], i),
+                                  "state": s["state"], "restarts": s["restarts"]}
+    return list(pods.values())
 
 
 @app.route("/api/k8s", method="GET")
@@ -1594,6 +1611,7 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
   .empty-state { color: #484f58; font-size: 13px; padding: 12px 0; }
   .warn-count { font-size: 11px; color: #d29922; text-transform: none; letter-spacing: 0; }
   .metric-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; margin-top: 12px; }
+  .fleet-instance { font-family: monospace; font-size: 12px; color: #8b949e; margin-top: 12px; }
   .metric-card { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 10px 12px; }
   .metric-card.warn { border-color: #d29922; }
   .metric-card.clickable { cursor: pointer; }
@@ -1685,6 +1703,29 @@ function tiles(metrics, n) {
       ${sparkline(values, m.threshold)}
     </div>`;
   }).join('');
+}
+
+function metricCard(metrics, n, head, tip, sub = '') {
+  const detail = `/node/${encodeURIComponent(n.host)}/${n.port}`;
+  return `<div class="metric-card clickable ${n.alive ? '' : 'down'} ${n.warnings.length ? 'warn' : ''}"
+      title="${tip}" onclick="window.open('${detail}', '_blank')">
+    <div class="metric-card-head"><div class="dot ${n.alive ? 'up' : 'down'}"></div>${head}</div>${sub}
+    <div class="tiles">${tiles(metrics, n)}</div>
+  </div>`;
+}
+
+const VIA = 'Forwards travel through the kube API server to admin port 9999.';
+
+function forwardBadge(p) {
+  if (p.state === 'up') return '';
+  if (p.state === 'reconnecting')
+    return `<span class="badge warn" title="${escHtml(`port-forward dropped ${p.restarts} time${p.restarts === 1 ? '' : 's'}; restarting. ${VIA}`)}">reconnecting</span>`;
+  return `<span class="badge" title="${escHtml(`Starting kubectl port-forward. ${VIA}`)}">connecting</span>`;
+}
+
+function podHead(name, role, forward) {
+  return `${escHtml(name)}
+    <span class="badge ${role === 'master' ? 'primary' : ''}">${escHtml(role || 'awaiting role')}</span>${forwardBadge(forward)}`;
 }
 """
 
@@ -1823,7 +1864,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </head>
 <body>
 
-<h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span><a class="nav" href="/k8s">Kubernetes →</a>
+<h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span><a class="nav" href="/k8s">Manage Kubernetes →</a>
   <details id="fleet-cpu" class="fleet-stat"><summary id="cpu-total"></summary>
     <div class="fleet-panel">
       <details id="cpu-k8s"><summary id="cpu-k8s-sum"></summary><div class="inner" id="cpu-k8s-body"></div></details>
@@ -1964,7 +2005,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span style="font-size:11px;color:#8b949e;margin-left:8px">Leave a field blank to turn that warning off.</span></div>
         </div>
       </details>
-      <div id="metric-cards" class="metric-cards"><div class="empty-state">No metrics yet.</div></div>
+      <div id="metric-cards"><div class="empty-state">No metrics yet.</div></div>
     </div>
 
     <details id="log-drawer">
@@ -2210,7 +2251,7 @@ async function saveThresholds() {
 async function refreshMetrics() {
   const d = await api('GET', '/api/metrics');
   if (!thresholdFormBuilt) buildThresholdForm(d.metrics);
-  const count = d.nodes.reduce((sum, n) => sum + n.warnings.length, 0);
+  const count = d.nodes.concat(d.pods).reduce((sum, n) => sum + n.warnings.length, 0);
   $('warn-count').textContent = count ? `${count} warning${count > 1 ? 's' : ''}` : '';
   const sum = vals => vals.reduce((a, b) => a + (b || 0), 0);
   const active = rows => rows.filter(r => r.alive && r.cpu_count != null);
@@ -2229,15 +2270,17 @@ async function refreshMetrics() {
   $('cpu-other-body').innerHTML = others.map(n => line(`${escHtml(n.host)}:${n.port} <span class="badge">${escHtml(n.runtime)}</span>`,
     `${n.alive ? `<b>${n.cpu_count ?? '–'}</b>` : 'down '}<span class="muted">of ${n.threads ?? '–'} configured</span>`)).join('');
   const el = $('metric-cards');
-  if (!d.nodes.length) { el.innerHTML = '<div class="empty-state">No nodes yet.</div>'; return; }
-  el.innerHTML = d.nodes.map(n => {
-    const detail = `/node/${encodeURIComponent(n.host)}/${n.port}`;
-    return `<div class="metric-card clickable ${n.alive ? '' : 'down'} ${n.warnings.length ? 'warn' : ''}"
-        title="Open all metrics for this node in a new tab" onclick="window.open('${detail}', '_blank')">
-      <div class="metric-card-head"><div class="dot ${n.alive ? 'up' : 'down'}"></div>${escHtml(n.host)}:${n.port}${n.alive ? '' : ' <span class="badge">down or unreachable</span>'}</div>
-      <div class="tiles">${tiles(d.metrics, n)}</div>
-    </div>`;
-  }).join('');
+  const empty = '<div class="empty-state">No nodes yet.</div>';
+  if (!d.nodes.length && !d.pods.length) { el.innerHTML = empty; return; }
+  const cards = list => `<div class="metric-cards">${list.join('')}</div>`;
+  const podGroups = Object.entries(Object.groupBy(d.pods, p => p.instance)).map(([name, pods]) =>
+    `<div class="fleet-instance">${escHtml(name)}</div>` + cards(pods.map(p =>
+      metricCard(d.metrics, p, podHead(p.name, p.role, p), 'Open all metrics for this pod in a new tab'))));
+  const nodeCards = d.nodes.map(n => metricCard(d.metrics, n,
+    `${escHtml(n.host)}:${n.port}${n.alive ? '' : ' <span class="badge">down or unreachable</span>'}`,
+    'Open all metrics for this node in a new tab'));
+  el.innerHTML = (podGroups.length ? `<h3>K8s Fleet</h3>${podGroups.join('')}` : '')
+    + `<h3>Other Fleet</h3>${nodeCards.length ? cards(nodeCards) : empty}`;
 }
 
 const WHERE = {
@@ -2532,29 +2575,16 @@ K8S_HTML = """<!DOCTYPE html>
 <script>
 """ + PAGE_JS + """
 const PHASE_BADGE = { Ready: 'ready', RollingUpdate: 'busy', Configuring: 'busy', NotReady: 'bad' };
-const VIA = 'Forwards travel through the kube API server to admin port 9999.';
 let openKey = null;
 let lastData = [];
 let metricDefs = [];
 
-function forwardBadge(p) {
-  if (p.state === 'up') return '';
-  if (p.state === 'reconnecting')
-    return `<span class="badge warn" title="${escHtml(`port-forward dropped ${p.restarts} time${p.restarts === 1 ? '' : 's'}; restarting. ${VIA}`)}">reconnecting</span>`;
-  return `<span class="badge" title="${escHtml(`Starting kubectl port-forward. ${VIA}`)}">connecting</span>`;
-}
-
 function podCard(p) {
-  const n = p.metrics;
   const detail = `/node/${encodeURIComponent(p.key)}/9999`;
-  return `<div class="metric-card clickable ${n.alive ? '' : 'down'} ${n.warnings.length ? 'warn' : ''}"
-      title="Open all metrics for this pod in a new tab" onclick="window.open('${detail}', '_blank')">
-    <div class="metric-card-head"><div class="dot ${n.alive ? 'up' : 'down'}"></div>${escHtml(p.name)}
-      <span class="badge ${p.role === 'master' ? 'primary' : ''}">${escHtml(p.role || 'awaiting role')}</span>${forwardBadge(p)}
-      <a href="${detail}" target="_blank" onclick="event.stopPropagation()">Details ↗</a></div>
-    <div class="pod-sub">${p.ready ? 'ready' : 'not ready'} · ${escHtml(p.ip || 'no IP')} · ${escHtml(p.node || 'unscheduled')}</div>
-    <div class="tiles">${tiles(metricDefs, n)}</div>
-  </div>`;
+  return metricCard(metricDefs, p.metrics,
+    `${podHead(p.name, p.role, p)}<a href="${detail}" target="_blank" onclick="event.stopPropagation()">Details ↗</a>`,
+    'Open all metrics for this pod in a new tab',
+    `<div class="pod-sub">${p.ready ? 'ready' : 'not ready'} · ${escHtml(p.ip || 'no IP')} · ${escHtml(p.node || 'unscheduled')}</div>`);
 }
 
 function instanceRow(scope, i) {

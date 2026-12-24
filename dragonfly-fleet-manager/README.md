@@ -97,7 +97,7 @@ Each node in the node list, and each Kubernetes context's API server, shows how 
 
 ## Kubernetes (dragonfly-operator)
 
-The "Kubernetes →" link in the page header opens a separate page that lists the Dragonfly instances managed by the [dragonfly-operator](https://github.com/dragonflydb/dragonfly-operator), that is, the resources of kind `Dragonfly` (`dragonflies.dragonflydb.io`). Pick a kube context, a namespace (blank means `default`, `*` means all namespaces), and click "Add". The app saves the watched contexts to `k8s.json` and refreshes them every 5 seconds.
+The "Manage Kubernetes →" link in the page header opens a separate page that lists the Dragonfly instances managed by the [dragonfly-operator](https://github.com/dragonflydb/dragonfly-operator), that is, the resources of kind `Dragonfly` (`dragonflies.dragonflydb.io`). Pick a kube context, a namespace (blank means `default`, `*` means all namespaces), and click "Add". The app saves the watched contexts to `k8s.json` and refreshes them every 5 seconds.
 
 Each instance shows its namespace, phase, ready pods out of `spec.replicas` (one master plus replicas), image, and the client Service address. Click an instance to see its pods with their role, readiness, IP and Kubernetes node. If a context cannot be read, its section shows the error and the other contexts still load.
 
@@ -131,7 +131,7 @@ Changing Instances adds or removes replicas without restarting the other pods. C
 
 The drawer's "Delete" section deletes the `Dragonfly` resource, and the operator's pods with it. Type the instance's name to enable the button. By default it keeps the password Secret and the snapshot and SSD volumes. Tick "Also delete Secret `<name>-password`" to delete the Secret too; the box appears only when the instance uses the Secret that "＋ Create instance" made. Tick "Also delete snapshot and SSD volumes" to delete the instance's PersistentVolumeClaims (label `app=<name>`), with the snapshots and tiered data on them.
 
-Operator pods never appear in the node list or in `nodes.json`: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it.
+Operator pods never appear in the node list or in `nodes.json`: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it. They do appear in the main page's "Instance Metrics" section, under "K8s Fleet" and grouped by instance, as read-only cards with the same tiles and warning thresholds as nodes; the nodes follow under "Other Fleet". Their warnings count toward the "N warnings" total, and clicking a pod's card opens its detail page.
 
 ## License
 
