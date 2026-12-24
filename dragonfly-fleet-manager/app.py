@@ -1070,6 +1070,7 @@ def node_metrics(n, metrics):
         "host": n["host"],
         "port": n["port"],
         "alive": up,
+        "runtime": n["runtime"],
         "threads": specified_threads(n),
         "series": {name: [s[name] for s in samples] for name in metrics},
         "warnings": [name for name in metrics if breached(name, latest.get(name))],
@@ -1319,7 +1320,7 @@ def k8s_cpu_rows():
                 info = last_info.get(key) if alive.get(key) else None
                 # Dragonfly runs one thread per limit CPU, rounded up
                 threads = math.ceil(i["cpu_limit"]) if i["cpu_limit"] else pod_threads.get(key)
-                rows[key] = {"threads": threads, "alive": info is not None,
+                rows[key] = {"instance": f"{scope['context']} / {i['namespace']}/{i['name']}", "threads": threads, "alive": info is not None,
                              "cpu_count": info and info.get("thread_count")}
     return list(rows.values())
 
@@ -1398,12 +1399,20 @@ def api_k8s_remove_scope():
 
 PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: system-ui, sans-serif; font-size: 14px; background: #0d1117; color: #e6edf3; }
-  h1 { position: relative; padding: 16px 24px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 18px; }
-  h1 span { color: #58a6ff; }
+  h1 { padding: 16px 24px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 18px; }
+  h1 > span { color: #58a6ff; }
   h1 a.nav { font-size: 12px; font-weight: normal; color: #58a6ff; margin-left: 12px; text-decoration: none; }
-  h1 .fleet-stat { position: absolute; right: 24px; top: 50%; transform: translateY(-50%); text-align: right;
-                   font-size: 12px; font-weight: normal; color: #8b949e; line-height: 20px; letter-spacing: .08em; }
-  h1 .fleet-stat b { color: #e6edf3; font-size: 16px; letter-spacing: 0; margin-left: 6px; font-variant-numeric: tabular-nums; }
+  h1 .fleet-stat { float: right; position: relative; margin: 0; font-size: 12px; font-weight: normal; color: #8b949e; }
+  h1 .fleet-stat > summary { padding: 0; background: none; border: none; gap: 8px; font-size: 12px; line-height: 22px; }
+  .fleet-stat b { color: #e6edf3; font-size: 16px; margin: 0 4px 0 6px; font-variant-numeric: tabular-nums; }
+  .fleet-stat .muted { color: #8b949e; }
+  .fleet-panel { position: absolute; top: calc(100% + 12px); right: 0; z-index: 20; width: 520px; padding: 12px;
+                 background: #161b22; border: 1px solid #30363d; border-radius: 6px; color: #e6edf3;
+                 box-shadow: 0 8px 24px rgba(1, 4, 9, .6); }
+  .fleet-panel .inner { padding: 8px 12px; }
+  .cpu-line { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 12px; }
+  .cpu-line > span:last-child { white-space: nowrap; }
+  .fleet-panel .note { color: #8b949e; font-size: 11px; line-height: 16px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #8b949e; margin-bottom: 12px; }
   h3 { font-size: 13px; color: #8b949e; margin: 16px 0 8px; }
   .layout { display: grid; grid-template-columns: 320px 1fr; gap: 0; height: calc(100vh - 51px); }
@@ -1711,7 +1720,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
 
 <h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span><a class="nav" href="/k8s">Kubernetes →</a>
-  <span id="fleet-cpu" class="fleet-stat" title="FLEET: sum of configured Dragonfly threads over all known instances and Kubernetes pods, reachable or not. A pod counts its CPU limit rounded up, or its thread count when it has no limit. ACTIVE: sum of V-CPU Count over the instances answering right now. KUBERNETES: the share from dragonfly-operator pods"></span></h1>
+  <details id="fleet-cpu" class="fleet-stat"><summary id="cpu-total"></summary>
+    <div class="fleet-panel">
+      <details id="cpu-k8s"><summary id="cpu-k8s-sum"></summary><div class="inner" id="cpu-k8s-body"></div></details>
+      <details id="cpu-other"><summary id="cpu-other-sum"></summary><div class="inner" id="cpu-other-body"></div></details>
+      <div class="note">Configured: each instance's thread count, or a pod's CPU limit rounded up.
+        Active: V-CPU Count of the instances answering right now.</div>
+    </div>
+  </details></h1>
 
 <div class="layout">
   <!-- Left panel: node management -->
@@ -2092,14 +2108,20 @@ async function refreshMetrics() {
   if (!thresholdFormBuilt) buildThresholdForm(d.metrics);
   const count = d.nodes.reduce((sum, n) => sum + n.warnings.length, 0);
   $('warn-count').textContent = count ? `${count} warning${count > 1 ? 's' : ''}` : '';
-  const across = (vals, rows, noun) => `<b>${vals.reduce((a, b) => a + b, 0)}</b><span style="color:#8b949e;letter-spacing:0">
-    across ${vals.length} of ${rows.length} ${noun}${rows.length === 1 ? '' : 's'}</span>`;
-  const threads = rows => rows.map(r => r.threads).filter(v => v != null);
-  const cpus = rows => rows.map(r => r.alive ? r.cpu_count : null).filter(v => v != null);
-  const all = d.nodes.map(n => ({threads: n.threads, alive: n.alive, cpu_count: n.series.cpu_count.at(-1)})).concat(d.k8s);
-  $('fleet-cpu').innerHTML = `<div>FLEET V-CPU TOTAL${across(threads(all), all, 'instance')} &nbsp;
-    ACTIVE FLEET V-CPU TOTAL${across(cpus(all), all, 'instance')}</div>` + (d.k8s.length ? `<div>KUBERNETES V-CPU${
-    across(threads(d.k8s), d.k8s, 'pod')} &nbsp; ACTIVE KUBERNETES V-CPU${across(cpus(d.k8s), d.k8s, 'pod')}</div>` : '');
+  const sum = vals => vals.reduce((a, b) => a + (b || 0), 0);
+  const active = rows => rows.filter(r => r.alive && r.cpu_count != null);
+  const usage = rows => `<b>${sum(active(rows).map(r => r.cpu_count))}</b><span class="muted">of ${sum(rows.map(r => r.threads))} configured</span>`;
+  const across = (rows, noun) => `<span class="muted">, across ${active(rows).length} of ${rows.length} ${noun}${rows.length === 1 ? '' : 's'}</span>`;
+  const line = (label, value) => `<div class="cpu-line"><span>${label}</span><span>${value}</span></div>`;
+  const others = d.nodes.map(n => ({...n, cpu_count: n.series.cpu_count.at(-1)}));
+  $('cpu-total').innerHTML = `<span>Total Dragonfly vCPU Usage${usage(others.concat(d.k8s))}</span>`;
+  $('cpu-k8s').hidden = !d.k8s.length;
+  $('cpu-k8s-sum').innerHTML = `<span>K8s Fleet${usage(d.k8s)}${across(d.k8s, 'pod')}</span>`;
+  $('cpu-k8s-body').innerHTML = Object.entries(Object.groupBy(d.k8s, r => r.instance))
+    .map(([name, rows]) => line(escHtml(name), usage(rows) + across(rows, 'pod'))).join('');
+  $('cpu-other-sum').innerHTML = `<span>Other Fleet${usage(others)}${across(others, 'instance')}</span>`;
+  $('cpu-other-body').innerHTML = others.map(n => line(`${escHtml(n.host)}:${n.port} <span class="badge">${escHtml(n.runtime)}</span>`,
+    `${n.alive ? `<b>${n.cpu_count ?? '–'}</b>` : 'down '}<span class="muted">of ${n.threads ?? '–'} configured</span>`)).join('');
   const el = $('metric-cards');
   if (!d.nodes.length) { el.innerHTML = '<div class="empty-state">No nodes yet.</div>'; return; }
   el.innerHTML = d.nodes.map(n => {
