@@ -107,7 +107,7 @@ The top right of the main page shows "Total Dragonfly vCPU Usage", the active vC
 
 The page needs:
 - `kubectl` on the `PATH` of the machine running this app
-- a context in your kubeconfig that can read `dragonflies`, `pods` and `secrets`, and can create `dragonflies` and `secrets` to use "＋ Create instance"
+- a context in your kubeconfig that can read `dragonflies`, `pods` and `secrets`, can create `dragonflies` and `secrets` to use "＋ Create instance", can patch `dragonflies` to use "Edit", and can delete `dragonflies`, `secrets` and `persistentvolumeclaims` to use "Delete"
 - the dragonfly-operator installed in that cluster
 
 "＋ Create instance" creates a new `Dragonfly` resource for the operator to run. Its fields:
@@ -117,12 +117,20 @@ The page needs:
 - **Version**: a Dragonfly release such as `v1.2.3`. Blank uses the operator's default image.
 - **CPUs** and **Memory (GB)**: the request and limit for each pod. Blank means no limit. Dragonfly runs one thread per CPU and each thread needs 256MB of its maxmemory, which is 80% of the memory limit. So Memory requires CPUs, and 1 GB allows at most 3 CPUs.
 - **Password**: stored as the Secret `<name>-password` and referenced from `spec.authentication.passwordFromSecret`.
-- **Snapshot schedule** (cron) and **Snapshot volume (GB)**: a volume gives each pod a PersistentVolumeClaim for snapshots, so they survive pod restarts.
+- **Snapshot schedule** (cron) and **Snapshot volume (GB)**: a volume gives each pod a PersistentVolumeClaim for snapshots, so they survive pod restarts. A schedule needs a volume, because the operator refuses a schedule with nowhere to write.
 - **Advanced**: "Pod start" (`OrderedReady` or `Parallel`, which cannot be changed after creation), "Service type", and "Image pull policy". `IfNotPresent` uses images already on the nodes.
 
 "Preview" shows the YAML with the password as `***`, and validates it against the cluster with a server-side dry run, so the cluster's own errors appear before anything is created. "Create" is enabled only after a preview of the current values succeeds. It uses `kubectl create`, never `apply`, so an existing name fails instead of being overwritten. After a create, the app watches the instance's namespace if no watched scope already covers it.
 
-The page does not change an instance after it is created. Operator pods never appear in the node list or in `nodes.json`: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it.
+An instance's drawer has an "Edit" section under its pods. Opening it fills the fields with the instance's current values: Instances, Version, CPUs, Memory (GB) and Snapshot schedule, with the same rules as "＋ Create instance". Clear an optional field to remove it, for example a blank Snapshot schedule removes the schedule and keeps the snapshot volume. "Pod start" is shown but cannot be changed after creation. A Snapshot schedule can be added only to an instance created with a snapshot volume.
+
+"Preview" lists each change as `field: old → new` and validates the patch with a server-side dry run. "Apply" is enabled only after a preview of the current values succeeds and finds something to change. It sends a JSON merge patch with only the changed fields. The patch carries the `resourceVersion` read when "Edit" opened, so if anyone changes the instance in the meantime, the apply fails with a conflict instead of overwriting their change. Reopen "Edit" to load the new values.
+
+Changing Instances adds or removes replicas without restarting the other pods. Changing Version, CPUs, Memory or Snapshot schedule changes the pod template, so the operator restarts the pods one at a time: replicas first, then the master fails over to an updated replica. The preview warns when a change restarts pods. Removing replicas keeps their snapshot volumes.
+
+The drawer's "Delete" section deletes the `Dragonfly` resource, and the operator's pods with it. Type the instance's name to enable the button. By default it keeps the password Secret and the snapshot volumes. Tick "Also delete Secret `<name>-password`" to delete the Secret too; the box appears only when the instance uses the Secret that "＋ Create instance" made. Tick "Also delete snapshot volumes" to delete the instance's PersistentVolumeClaims (label `app=<name>`) and the snapshots on them.
+
+Operator pods never appear in the node list or in `nodes.json`: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it.
 
 ## License
 

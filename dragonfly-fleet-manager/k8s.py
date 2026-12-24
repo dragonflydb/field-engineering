@@ -81,8 +81,29 @@ def secret(context, namespace, ref):
     return base64.b64decode(data["data"][ref["key"]]).decode()
 
 
+MEMORY_UNITS = {"": 1, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40}
+
+
+def gib(q):
+    m = re.fullmatch(r"([\d.]+)([A-Za-z]*)", str(q))
+    if not m or m[2] not in MEMORY_UNITS:
+        raise ValueError(f"cannot read memory quantity {q}")
+    return float(m[1]) * MEMORY_UNITS[m[2]] / 2**30
+
+
 def quantity(x):
     return str(int(x) if x.is_integer() else x)
+
+
+def image(version):
+    return version and f"docker.dragonflydb.io/dragonflydb/dragonfly:{version}" or None
+
+
+def resources(cpus, memory_gb):
+    """Request and limit set together, as create does; None for no limits."""
+    limits = {**({"cpu": quantity(cpus)} if cpus else {}),
+              **({"memory": quantity(memory_gb) + "Gi"} if memory_gb else {})}
+    return {"requests": limits, "limits": limits} if limits else None
 
 
 def manifest(spec, mask=False):
@@ -91,11 +112,9 @@ def manifest(spec, mask=False):
     objects, df = [], {"replicas": spec.instances, "podManagementPolicy": spec.pod_policy,
                        "imagePullPolicy": spec.pull_policy}
     if spec.version:
-        df["image"] = f"docker.dragonflydb.io/dragonflydb/dragonfly:{spec.version}"
-    limits = {**({"cpu": quantity(spec.cpus)} if spec.cpus else {}),
-              **({"memory": quantity(spec.memory_gb) + "Gi"} if spec.memory_gb else {})}
-    if limits:
-        df["resources"] = {"requests": limits, "limits": limits}
+        df["image"] = image(spec.version)
+    if spec.cpus or spec.memory_gb:
+        df["resources"] = resources(spec.cpus, spec.memory_gb)
     if spec.password:
         secret = f"{spec.name}-password"
         objects.append({"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
@@ -130,6 +149,76 @@ def preview(context, masked):
         return {"yaml": text, "error": None}
     except RuntimeError as e:
         return {"yaml": text, "error": str(e)}
+
+
+def dragonfly(context, namespace, name):
+    return json.loads(kubectl("--context", context, "-n", namespace, "get", "dragonfly", name, "-o", "json"))
+
+
+def app_secret(df):
+    """The password Secret's name when it is the one create made."""
+    name = f"{df['metadata']['name']}-password"
+    ref = (df["spec"].get("authentication") or {}).get("passwordFromSecret") or {}
+    return name if ref.get("name") == name else None
+
+
+def fields(df):
+    """The editable fields of a live Dragonfly, as the form shows them."""
+    spec = df["spec"]
+    limits = (spec.get("resources") or {}).get("limits") or {}
+    _, colon, tag = (spec.get("image") or "").rpartition(":")
+    return {"instances": spec.get("replicas"), "version": tag if colon and "/" not in tag else "",
+            "cpus": cpus(limits["cpu"]) if "cpu" in limits else None,
+            "memory_gb": gib(limits["memory"]) if "memory" in limits else None,
+            "snapshot_cron": (spec.get("snapshot") or {}).get("cron")}
+
+
+def change(current, spec):
+    """JSON merge patch of the fields spec changes, and rows describing them."""
+    old, df, changes = fields(current), {}, []
+
+    def differs(field, was, now, restarts):
+        changes.append({"field": field, "old": was, "new": now, "restarts": restarts})
+
+    if spec.instances != old["instances"]:
+        df["replicas"] = spec.instances
+        differs("replicas", old["instances"], spec.instances, False)
+    if spec.version != old["version"]:
+        df["image"] = image(spec.version)
+        differs("image", current["spec"].get("image"), df["image"], True)
+    if (spec.cpus, spec.memory_gb) != (old["cpus"], old["memory_gb"]):
+        df["resources"] = resources(spec.cpus, spec.memory_gb)
+        for field, key in (("cpus", "cpus"), ("memory (GB)", "memory_gb")):
+            if getattr(spec, key) != old[key]:
+                differs(field, old[key], getattr(spec, key), True)
+    if spec.snapshot_cron != old["snapshot_cron"]:
+        snapshot = current["spec"].get("snapshot") or {}
+        # the operator refuses a cron with nowhere to write
+        if spec.snapshot_cron and not any(snapshot.get(k) for k in (
+                "persistentVolumeClaimSpec", "existingPersistentVolumeClaimName", "dir")):
+            raise ValueError("Snapshot schedule needs a snapshot volume, which is set at creation")
+        # null removes cron and keeps the volume spec
+        df["snapshot"] = {"cron": spec.snapshot_cron}
+        differs("snapshot cron", old["snapshot_cron"], spec.snapshot_cron, True)
+    # a stale resourceVersion makes the server refuse it
+    return {"metadata": {"resourceVersion": spec.resource_version}, "spec": df}, changes
+
+
+def patch(context, namespace, name, body, *flags):
+    return kubectl("--context", context, "-n", namespace, "patch", "dragonfly", name,
+                   "--type", "merge", "-p", json.dumps(body), *flags)
+
+
+def delete(context, namespace, name, secret, volumes):
+    where = ("--context", context, "-n", namespace)
+    own = app_secret(dragonfly(context, namespace, name))
+    output = kubectl(*where, "delete", "dragonfly", name)
+    if secret and own:
+        output += kubectl(*where, "delete", "secret", own)
+    if volumes:
+        # PVCs outlive their pods briefly; waiting would time out
+        output += kubectl(*where, "delete", "pvc", "-l", f"app={name}", "--wait=false")
+    return output
 
 
 class Forward:

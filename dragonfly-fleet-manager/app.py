@@ -1177,7 +1177,7 @@ def read_choice(data, field, choices):
     return value
 
 
-def read_create(data):
+def read_instance(data):
     context = (data.get("context") or "").strip()
     if not context:
         raise ValueError("pick a kube context")
@@ -1185,6 +1185,11 @@ def read_create(data):
     # 40 leaves room for StatefulSet pod and PVC suffixes
     if len(name) > 40 or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", name):
         raise ValueError("name must be lowercase letters, digits and '-', at most 40 characters")
+    return {"context": context, "namespace": (data.get("namespace") or "").strip() or "default", "name": name}
+
+
+def read_sizing(data):
+    """The fields create and edit share."""
     instances = read_number(data, "instances", "Instances", int)
     if not instances:
         raise ValueError("Instances must be at least 1")
@@ -1200,14 +1205,41 @@ def read_create(data):
     cron = " ".join((data.get("snapshot_cron") or "").split())
     if cron and not re.fullmatch(CRON, cron):
         raise ValueError("Snapshot schedule needs 5 to 7 cron fields, e.g. 0 * * * *")
+    return {"instances": instances, "version": version and "v" + version.lstrip("v"),
+            "cpus": cpus, "memory_gb": memory_gb, "snapshot_cron": cron or None}
+
+
+def read_create(data):
+    sizing = read_sizing(data)
+    snapshot_gb = read_number(data, "snapshot_gb", "Snapshot volume (GB)", int)
+    # the operator refuses a cron with nowhere to write
+    if sizing["snapshot_cron"] and not snapshot_gb:
+        raise ValueError("Snapshot schedule needs a snapshot volume")
     return CreateSpec(
-        context=context, namespace=(data.get("namespace") or "").strip() or "default", name=name,
-        instances=instances, version=version and "v" + version.lstrip("v"),
-        cpus=cpus, memory_gb=memory_gb, password=read_password(data) or None,
-        snapshot_cron=cron or None, snapshot_gb=read_number(data, "snapshot_gb", "Snapshot volume (GB)", int),
+        **read_instance(data), **sizing, password=read_password(data) or None, snapshot_gb=snapshot_gb,
         pod_policy=read_choice(data, "pod_policy", ("OrderedReady", "Parallel")),
         service_type=read_choice(data, "service_type", ("ClusterIP", "LoadBalancer", "NodePort")),
         pull_policy=read_choice(data, "pull_policy", ("Always", "IfNotPresent")))
+
+
+class ChangeSpec(NamedTuple):
+    context: str
+    namespace: str
+    name: str
+    resource_version: str
+    instances: int
+    version: str  # "" means the operator's default image
+    cpus: float | None
+    memory_gb: float | None
+    snapshot_cron: str | None
+
+
+def read_change(data):
+    """Every field is the full desired value; blank removes it."""
+    resource_version = str(data.get("resource_version") or "").strip()
+    if not resource_version:
+        raise ValueError("missing resource_version; reopen Edit")
+    return ChangeSpec(**read_instance(data), resource_version=resource_version, **read_sizing(data))
 
 
 @app.route("/k8s")
@@ -1381,6 +1413,67 @@ def api_k8s_create():
     if not any(s["context"] == spec.context and s["namespace"] in (spec.namespace, "*") for s in k8s_scopes):
         k8s_scopes.append({"context": spec.context, "namespace": spec.namespace})
         save_scopes()
+    k8s_wake.set()
+    return json.dumps({"ok": True, "output": output})
+
+
+@app.route("/api/k8s/instance", method="GET")
+def api_k8s_instance():
+    response.content_type = "application/json"
+    try:
+        where = read_instance(request.query)
+        df = k8s.dragonfly(**where)
+        form = {**where, **k8s.fields(df), "resource_version": df["metadata"]["resourceVersion"],
+                "pod_policy": df["spec"].get("podManagementPolicy") or "OrderedReady",
+                "app_secret": k8s.app_secret(df)}
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    return json.dumps({"ok": True, "form": form})
+
+
+def planned_change(data):
+    spec = read_change(data)
+    patch, changes = k8s.change(k8s.dragonfly(spec.context, spec.namespace, spec.name), spec)
+    return spec, patch, changes
+
+
+@app.route("/api/k8s/change/preview", method="POST")
+def api_k8s_change_preview():
+    response.content_type = "application/json"
+    try:
+        spec, patch, changes = planned_change(request.json or {})
+        if changes:
+            k8s.patch(spec.context, spec.namespace, spec.name, patch, "--dry-run=server")
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "changes": [], "error": str(e)})
+    return json.dumps({"ok": True, "changes": changes, "error": None})
+
+
+@app.route("/api/k8s/change/apply", method="POST")
+def api_k8s_change_apply():
+    response.content_type = "application/json"
+    try:
+        spec, patch, changes = planned_change(request.json or {})
+        if not changes:
+            return json.dumps({"ok": False, "error": "Nothing to change"})
+        output = k8s.patch(spec.context, spec.namespace, spec.name, patch)
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    k8s_wake.set()
+    return json.dumps({"ok": True, "output": output})
+
+
+@app.route("/api/k8s/delete", method="POST")
+def api_k8s_delete():
+    response.content_type = "application/json"
+    data = request.json or {}
+    try:
+        where = read_instance(data)
+        if data.get("confirm") != where["name"]:
+            raise ValueError(f"type {where['name']} to confirm")
+        output = k8s.delete(**where, secret=bool(data.get("secret")), volumes=bool(data.get("volumes")))
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "error": str(e)})
     k8s_wake.set()
     return json.dumps({"ok": True, "output": output})
 
@@ -2328,6 +2421,10 @@ K8S_HTML = """<!DOCTYPE html>
   .c-out { margin-top: 8px; background: #010409; border: 1px solid #30363d; border-radius: 6px; padding: 12px;
            font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 360px; overflow-y: auto; }
   .btn:disabled { opacity: .5; cursor: not-allowed; }
+  #i-panel { margin-top: 12px; }
+  #d-box > summary { color: #f85149; }
+  #d-box .inner { border-color: #f85149; font-size: 13px; }
+  .note { margin-top: 8px; font-size: 12px; color: #d29922; }
 </style>
 </head>
 <body>
@@ -2381,6 +2478,41 @@ K8S_HTML = """<!DOCTYPE html>
   <div id="c-result" class="c-out" hidden></div>
 </div>
 """ + CRON_PRESETS + """<div id="scopes"><div class="section empty-state">Loading…</div></div>
+<div id="i-park" hidden><div id="i-panel">
+  <details id="e-box" ontoggle="if (this.open) openEdit()">
+    <summary>Edit</summary>
+    <div class="inner" id="e-form">
+      <div class="form-row">
+        <div class="field"><label>Instances <span id="e-hint"></span></label><input id="e-instances" title="Total pods: one master plus replicas" style="width:60px"></div>
+        <div class="field"><label>Version</label><input id="e-version" placeholder="operator default" style="width:120px"></div>
+        <div class="field"><label>CPUs</label><input id="e-cpus" placeholder="no limit" title="CPU request and limit per pod; Dragonfly runs one thread per CPU" style="width:70px"></div>
+        <div class="field"><label>Memory (GB)</label><input id="e-mem" placeholder="no limit" title="Memory request and limit per pod; needs CPUs, 256MB per CPU from 80% of it" style="width:80px"></div>
+        <div class="field"><label>Snapshot schedule</label><input id="e-cron" list="cron-presets" placeholder="none" title="Cron schedule for snapshots, e.g. 0 * * * * for hourly" style="width:110px"></div>
+        <div class="field"><label>Pod start</label><span id="e-policy" style="font-size:13px;padding:6px 0"></span></div>
+      </div>
+      <div class="form-row" style="margin-top:8px">
+        <button class="btn" onclick="previewEdit()">Preview</button>
+        <button id="e-go" class="btn primary" disabled onclick="applyEdit()" title="Preview the current values first">Apply</button>
+      </div>
+      <div id="e-error" style="margin-top:8px;font-size:12px;color:#f85149;white-space:pre-wrap"></div>
+      <div id="e-changes" class="c-out" hidden></div>
+    </div>
+  </details>
+  <div id="e-result" class="c-out" hidden></div>
+  <details id="d-box">
+    <summary>Delete</summary>
+    <div class="inner" id="d-form">
+      <div>Deletes the Dragonfly <b id="d-name"></b> and its pods. The password Secret and snapshot volumes are kept unless you tick the boxes below.</div>
+      <label id="d-secret-row" style="display:block;margin-top:8px"><input type="checkbox" id="d-secret"> Also delete Secret <span id="d-secret-name"></span></label>
+      <label style="display:block;margin-top:4px"><input type="checkbox" id="d-volumes"> Also delete snapshot volumes (data is lost)</label>
+      <div class="form-row" style="margin-top:8px">
+        <input id="d-confirm" style="width:220px">
+        <button id="d-go" class="btn danger" disabled onclick="deleteInstance()">Delete</button>
+      </div>
+      <div id="d-error" style="margin-top:8px;font-size:12px;color:#f85149"></div>
+    </div>
+  </details>
+</div></div>
 <script>
 """ + PAGE_JS + """
 const PHASE_BADGE = { Ready: 'ready', RollingUpdate: 'busy', Configuring: 'busy', NotReady: 'bad' };
@@ -2415,14 +2547,15 @@ function instanceRow(scope, i) {
   const replicas = Math.max((i.replicas ?? 1) - 1, 0);
   const pods = i.pods.length ? `<div class="metric-cards">${i.pods.map(podCard).join('')}</div>`
     : '<div class="empty-state">No pods found for this instance.</div>';
-  return `<div class="node-row${open ? ' open' : ''}" data-key="${escHtml(key)}" onclick="toggle(this.dataset.key)">
+  return `<div class="node-row${open ? ' open' : ''}" data-key="${escHtml(key)}" data-context="${escHtml(scope.context)}"
+      data-namespace="${escHtml(i.namespace)}" data-name="${escHtml(i.name)}" onclick="toggle(this.dataset)">
       <div class="dot ${i.phase === 'Ready' ? 'up' : 'down'}"></div>
       <span class="node-label">${escHtml(i.name)}</span>
       <span class="badge">${escHtml(i.namespace)}</span>
       <span class="badge ${PHASE_BADGE[i.phase] || ''}">${escHtml(i.phase || 'no status')}</span>
       <span class="badge">${i.ready}/${i.replicas ?? '?'} pods ready · 1 master + ${replicas} replica${replicas === 1 ? '' : 's'}</span>
       <span class="sub" style="flex-basis:100%">${escHtml(tag)} · ${escHtml(i.service)}</span>
-    </div>${open ? `<div class="node-drawer">${pods}</div>` : ''}`;
+    </div>${open ? `<div class="node-drawer">${pods}<div class="i-slot"></div></div>` : ''}`;
 }
 
 function scopeSection(scope) {
@@ -2443,13 +2576,124 @@ function render() {
   const html = lastData.length ? lastData.map(scopeSection).join('')
     : '<div class="section empty-state">No contexts watched yet. Add one above.</div>';
   const el = $('scopes');
-  if (el.dataset.html !== html) el.innerHTML = el.dataset.html = html;
+  if (el.dataset.html === html) return;
+  // moving the panel keeps typed values and open sections
+  const panel = $('i-panel'), focused = panel.contains(document.activeElement) && document.activeElement;
+  $('i-park').append(panel);
+  el.innerHTML = el.dataset.html = html;
+  el.querySelector('.i-slot')?.append(panel);
+  if (focused) focused.focus();
 }
 
-function toggle(key) {
-  openKey = openKey === key ? null : key;
+let target = null;  // { context, namespace, name } of the open drawer
+let resourceVersion = null;
+let edited = null;  // edit form JSON that last previewed cleanly with changes
+
+function toggle(row) {
+  openKey = openKey === row.key ? null : row.key;
+  target = openKey && { context: row.context, namespace: row.namespace, name: row.name };
+  for (const id of ['e-box', 'd-box']) $(id).open = false;
+  for (const id of ['e-result', 'e-changes']) $(id).hidden = true;
+  for (const id of ['e-error', 'd-error']) $(id).textContent = '';
+  $('d-confirm').value = '';
+  $('d-secret').checked = $('d-volumes').checked = false;
+  if (target) {
+    $('d-name').textContent = target.name;
+    $('d-confirm').placeholder = `Type ${target.name} to confirm`;
+    loadInstance();
+  }
   render();
 }
+
+async function loadInstance() {
+  const want = target;
+  const d = await api('GET', '/api/k8s/instance?' + new URLSearchParams(want));
+  if (want !== target) return null;
+  if (!d.ok) { $('e-error').textContent = $('d-error').textContent = d.error; return null; }
+  $('d-secret-name').textContent = d.form.app_secret;
+  $('d-secret-row').hidden = !d.form.app_secret;
+  deleteChanged();
+  return d.form;
+}
+
+async function openEdit() {
+  $('e-error').textContent = 'Loading…';
+  $('e-changes').hidden = true;
+  const f = await loadInstance();
+  if (!f) return;
+  $('e-error').textContent = '';
+  resourceVersion = f.resource_version;
+  $('e-instances').value = f.instances ?? '';
+  $('e-version').value = f.version;
+  $('e-cpus').value = f.cpus ?? '';
+  $('e-mem').value = f.memory_gb ?? '';
+  $('e-cron').value = f.snapshot_cron ?? '';
+  $('e-policy').textContent = `${f.pod_policy} (fixed at creation)`;
+  edited = null;
+  editChanged();
+}
+
+function editForm() {
+  return { ...target, resource_version: resourceVersion, instances: $('e-instances').value.trim(),
+    version: $('e-version').value.trim(), cpus: $('e-cpus').value.trim(), memory_gb: $('e-mem').value.trim(),
+    snapshot_cron: $('e-cron').value.trim() };
+}
+
+function editChanged() {
+  const n = parseInt($('e-instances').value, 10);
+  $('e-hint').textContent = n >= 1 ? `(1 master + ${n - 1} replica${n === 2 ? '' : 's'})` : '';
+  $('e-go').disabled = edited !== JSON.stringify(editForm());
+}
+
+const RESTART_NOTE = 'Pods restart one at a time, replicas first, then the master fails over.';
+
+async function previewEdit() {
+  const body = editForm();
+  $('e-result').hidden = true;
+  $('e-error').textContent = 'Validating against the cluster…';
+  const d = await api('POST', '/api/k8s/change/preview', body);
+  $('e-error').textContent = d.error || '';
+  const none = v => v ?? 'none';
+  $('e-changes').innerHTML = !d.ok ? '' : d.changes.length
+    ? d.changes.map(c => `<div>${escHtml(c.field)}: ${escHtml(none(c.old))} → ${escHtml(none(c.new))}</div>`).join('')
+      + (d.changes.some(c => c.restarts) ? `<div class="note">${RESTART_NOTE}</div>` : '')
+    : 'Nothing to change';
+  $('e-changes').hidden = !d.ok;
+  edited = d.ok && d.changes.length ? JSON.stringify(body) : null;
+  editChanged();
+}
+
+async function applyEdit() {
+  $('e-go').disabled = true;
+  const d = await api('POST', '/api/k8s/change/apply', editForm());
+  edited = null;
+  if (!d.ok) { $('e-error').textContent = d.error; return; }
+  $('e-error').textContent = '';
+  $('e-changes').hidden = true;
+  $('e-box').open = false;
+  $('e-result').textContent = d.output;
+  $('e-result').hidden = false;
+  refresh();
+}
+
+function deleteChanged() {
+  $('d-go').disabled = !target || $('d-confirm').value !== target.name;
+}
+
+async function deleteInstance() {
+  $('d-go').disabled = true;
+  const d = await api('POST', '/api/k8s/delete', { ...target, confirm: $('d-confirm').value,
+    secret: !$('d-secret-row').hidden && $('d-secret').checked, volumes: $('d-volumes').checked });
+  if (!d.ok) { $('d-error').textContent = d.error; deleteChanged(); return; }
+  toggle({ key: openKey });
+  $('c-result').textContent = d.output;
+  $('c-result').hidden = false;
+  $('c-result').scrollIntoView();
+  refresh();
+}
+
+$('e-form').addEventListener('input', editChanged);
+$('d-confirm').addEventListener('input', deleteChanged);
 
 async function refresh() {
   const d = await api('GET', '/api/k8s');
