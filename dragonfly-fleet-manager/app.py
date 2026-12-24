@@ -320,7 +320,7 @@ METRICS = {
     "evictions_per_sec": Metric("Evictions/sec", "", "above", 0, per_second("evicted_keys")),
     "connected_clients": Metric("Clients", "", "above", 1000, lambda cur, prev, dt: cur["connected_clients"]),
     "blocked_clients": Metric("Blocked clients", "", "above", 0, lambda cur, prev, dt: cur["blocked_clients"]),
-    # ssd_gb is added from nodes.json by poll_nodes()
+    # ssd_gb is added from nodes.json or the pod's Dragonfly by poll_nodes()
     "ssd_pct": Metric("SSD used", "%", "above", 80,
                       lambda cur, prev, dt: 100 * cur["tiered_allocated_bytes"] / (cur["ssd_gb"] * 2**30)
                       if cur.get("ssd_gb") else None),
@@ -427,7 +427,7 @@ def poll_nodes():
             for k, info in infos.items():
                 if info is None:
                     continue
-                info["ssd_gb"] = (find_node(k) or {}).get("tiered_gb")
+                info["ssd_gb"] = (find_target(k) or {}).get("tiered_gb")
                 t0, prev = previous.get(k, (now, None))
                 history.setdefault(k, deque(maxlen=HISTORY_LEN)).append(sample(info, prev, now - t0))
             last_info = {k: info for k, info in infos.items() if info is not None}
@@ -1269,7 +1269,6 @@ def scope_status(scope, servers):
 
 
 ADMIN_PORT = 9999  # the operator's own pod port; never has TLS
-POD_METRICS = {name: METRICS[name] for name in ("memory_pct", "ops_per_sec", "cpu_pct", "connected_clients")}
 k8s_view = []  # scope statuses from the latest k8s_loop tick
 k8s_wake = threading.Event()
 forwards = {}  # pod key -> k8s.Forward, owned by k8s_loop
@@ -1337,7 +1336,8 @@ def k8s_loop():
                     for p in i["pods"]:
                         desired[pod_key(scope["context"], i["namespace"], p["name"])] = {
                             "context": scope["context"], "namespace": i["namespace"], "instance": i["name"],
-                            "pod": p["name"], "uid": p["uid"], "password": secret}
+                            "pod": p["name"], "uid": p["uid"], "password": secret,
+                            "tiered_gb": i["tiered_gb"]}
             k8s_targets = reconcile(desired)
             k8s_view = view
             k8s_wake.wait(POLL_SECONDS)
@@ -1363,7 +1363,7 @@ def pod_status(context, namespace, p):
     key = pod_key(context, namespace, p["name"])
     t = k8s_targets.get(key) or {"state": "connecting", "restarts": 0}
     n = find_target(key) or {"host": key[0], "port": ADMIN_PORT, "runtime": "k8s", "addr": None}
-    return {**p, "key": key[0], "state": t["state"], "restarts": t["restarts"], "metrics": node_metrics(n, POD_METRICS)}
+    return {**p, "key": key[0], "state": t["state"], "restarts": t["restarts"], "metrics": node_metrics(n, METRICS)}
 
 
 @app.route("/api/k8s", method="GET")
@@ -1377,7 +1377,7 @@ def api_k8s():
         instances = [{**i, "pods": [pod_status(status["context"], i["namespace"], p) for p in i["pods"]]}
                      for i in status["instances"]]
         scopes.append({**status, "instances": instances})
-    return json.dumps({"metrics": metric_defs(POD_METRICS), "scopes": scopes})
+    return json.dumps({"metrics": metric_defs(METRICS), "scopes": scopes})
 
 
 @app.route("/api/k8s/scopes/add", method="POST")
@@ -2547,10 +2547,11 @@ function forwardBadge(p) {
 function podCard(p) {
   const n = p.metrics;
   const detail = `/node/${encodeURIComponent(p.key)}/9999`;
-  return `<div class="metric-card ${n.alive ? '' : 'down'} ${n.warnings.length ? 'warn' : ''}">
+  return `<div class="metric-card clickable ${n.alive ? '' : 'down'} ${n.warnings.length ? 'warn' : ''}"
+      title="Open all metrics for this pod in a new tab" onclick="window.open('${detail}', '_blank')">
     <div class="metric-card-head"><div class="dot ${n.alive ? 'up' : 'down'}"></div>${escHtml(p.name)}
       <span class="badge ${p.role === 'master' ? 'primary' : ''}">${escHtml(p.role || 'awaiting role')}</span>${forwardBadge(p)}
-      <a href="${detail}" target="_blank">Details ↗</a></div>
+      <a href="${detail}" target="_blank" onclick="event.stopPropagation()">Details ↗</a></div>
     <div class="pod-sub">${p.ready ? 'ready' : 'not ready'} · ${escHtml(p.ip || 'no IP')} · ${escHtml(p.node || 'unscheduled')}</div>
     <div class="tiles">${tiles(metricDefs, n)}</div>
   </div>`;

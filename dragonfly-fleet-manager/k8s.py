@@ -74,7 +74,7 @@ def instances(scope):
             "image": spec.get("image"), "service": f"{service}.{ns}.svc.cluster.local:6379",
             "master": next((p["name"] for p in members if p["role"] == "master"), None), "pods": members,
             "auth": (spec.get("authentication") or {}).get("passwordFromSecret"),
-            "cpu_limit": limit and cpus(limit),
+            "cpu_limit": limit and cpus(limit), "tiered_gb": tiered_gb(spec),
         })
     return sorted(result, key=lambda i: (i["namespace"], i["name"]))
 
