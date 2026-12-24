@@ -103,6 +103,8 @@ Each instance shows its namespace, phase, ready pods out of `spec.replicas` (one
 
 Each pod also shows live metrics: memory used, ops/sec, CPU and clients, with sparklines. "Details ↗" opens the same detail page as a node in the node list. The app reaches each pod with `kubectl port-forward` to the Dragonfly admin port 9999, which the operator runs without TLS. The forward goes through the cluster's API server, so the context's connection badge applies to it too. If a forward drops or the pod is recreated, the app restarts the forward and keeps the pod's 5-minute history. The pod shows an amber "reconnecting" badge until the forward is back. If the instance sets `spec.authentication.passwordFromSecret`, the app reads the password from that Secret and keeps it in memory only. It never writes it to disk or to the log.
 
+The main page's V-CPU totals include the watched pods, and a second line, "KUBERNETES V-CPU", shows their share. A pod with a CPU limit counts that limit rounded up to a whole V-CPU, so `1.5` counts 2. A pod without a limit counts the thread count it last reported.
+
 The page needs:
 - `kubectl` on the `PATH` of the machine running this app
 - a context in your kubeconfig that can read `dragonflies`, `pods` and `secrets`, and can create `dragonflies` and `secrets` to use "＋ Create instance"

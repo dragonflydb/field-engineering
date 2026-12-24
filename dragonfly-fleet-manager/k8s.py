@@ -45,6 +45,11 @@ def pod_ready(pod):
     return any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))
 
 
+def cpus(q):
+    q = str(q)
+    return int(q[:-1]) / 1000 if q.endswith("m") else float(q)
+
+
 def instances(scope):
     dragonflies = get(scope, "dragonflies")
     pods = {}  # (namespace, dragonfly name) -> [pod]
@@ -59,12 +64,14 @@ def instances(scope):
         ns, name, spec = df["metadata"]["namespace"], df["metadata"]["name"], df["spec"]
         members = sorted(pods.get((ns, name), []), key=lambda p: p["name"])
         service = (spec.get("serviceSpec") or {}).get("name") or name
+        limit = ((spec.get("resources") or {}).get("limits") or {}).get("cpu")
         result.append({
             "namespace": ns, "name": name, "phase": df.get("status", {}).get("phase"),
             "replicas": spec.get("replicas"), "ready": sum(p["ready"] for p in members),
             "image": spec.get("image"), "service": f"{service}.{ns}.svc.cluster.local:6379",
             "master": next((p["name"] for p in members if p["role"] == "master"), None), "pods": members,
             "auth": (spec.get("authentication") or {}).get("passwordFromSecret"),
+            "cpu_limit": limit and cpus(limit),
         })
     return sorted(result, key=lambda i: (i["namespace"], i["name"]))
 

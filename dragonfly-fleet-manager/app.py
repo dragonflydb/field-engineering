@@ -48,6 +48,7 @@ history = {}  # (host, port) -> deque of {metric name: value}, newest last
 pruned = {}  # (host, port) -> {file, time, output or error}
 # operator pod key -> forwarded addr, password and forward state
 k8s_targets = {}
+pod_threads = {}  # pod key -> last INFO thread_count, kept while down
 POLL_SECONDS = 5
 HISTORY_LEN = 60  # 5 minutes of samples
 
@@ -436,6 +437,7 @@ def poll_nodes():
                 n["threads"] = last_info[node_key(n)]["thread_count"]
             if learned:
                 save_nodes(nodes)
+            pod_threads.update({k: last_info[k]["thread_count"] for k in k8s_targets if k in last_info})
             auto_prune()
             previous = {k: (now, info) for k, info in last_info.items()}
             time.sleep(POLL_SECONDS)
@@ -1082,7 +1084,8 @@ def metric_defs(metrics):
 @app.route("/api/metrics", method="GET")
 def api_metrics():
     response.content_type = "application/json"
-    return json.dumps({"metrics": metric_defs(METRICS), "nodes": [node_metrics(n, METRICS) for n in nodes]})
+    return json.dumps({"metrics": metric_defs(METRICS), "nodes": [node_metrics(n, METRICS) for n in nodes],
+                       "k8s": k8s_cpu_rows()})
 
 
 @app.route("/api/nodes/<host>/<port:int>/metrics", method="GET")
@@ -1306,6 +1309,21 @@ def k8s_loop():
             k8s_wake.clear()
 
 
+def k8s_cpu_rows():
+    """One row per desired pod, deduplicated across scopes."""
+    rows = {}
+    for scope in k8s_view:
+        for i in scope["instances"]:
+            for n in range(i["replicas"] or 0):
+                key = pod_key(scope["context"], i["namespace"], f"{i['name']}-{n}")
+                info = last_info.get(key) if alive.get(key) else None
+                # Dragonfly runs one thread per limit CPU, rounded up
+                threads = math.ceil(i["cpu_limit"]) if i["cpu_limit"] else pod_threads.get(key)
+                rows[key] = {"threads": threads, "alive": info is not None,
+                             "cpu_count": info and info.get("thread_count")}
+    return list(rows.values())
+
+
 def pod_status(context, namespace, p):
     key = pod_key(context, namespace, p["name"])
     t = k8s_targets.get(key) or {"state": "connecting", "restarts": 0}
@@ -1380,10 +1398,11 @@ def api_k8s_remove_scope():
 
 PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: system-ui, sans-serif; font-size: 14px; background: #0d1117; color: #e6edf3; }
-  h1 { padding: 16px 24px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 18px; }
+  h1 { position: relative; padding: 16px 24px; background: #161b22; border-bottom: 1px solid #30363d; font-size: 18px; }
   h1 span { color: #58a6ff; }
   h1 a.nav { font-size: 12px; font-weight: normal; color: #58a6ff; margin-left: 12px; text-decoration: none; }
-  h1 .fleet-stat { float: right; font-size: 12px; font-weight: normal; color: #8b949e; line-height: 22px; letter-spacing: .08em; }
+  h1 .fleet-stat { position: absolute; right: 24px; top: 50%; transform: translateY(-50%); text-align: right;
+                   font-size: 12px; font-weight: normal; color: #8b949e; line-height: 20px; letter-spacing: .08em; }
   h1 .fleet-stat b { color: #e6edf3; font-size: 16px; letter-spacing: 0; margin-left: 6px; font-variant-numeric: tabular-nums; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #8b949e; margin-bottom: 12px; }
   h3 { font-size: 13px; color: #8b949e; margin: 16px 0 8px; }
@@ -1692,7 +1711,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
 
 <h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span><a class="nav" href="/k8s">Kubernetes →</a>
-  <span id="fleet-cpu" class="fleet-stat" title="FLEET: sum of configured Dragonfly threads over all known instances, reachable or not. ACTIVE: sum of V-CPU Count over the instances answering right now"></span></h1>
+  <span id="fleet-cpu" class="fleet-stat" title="FLEET: sum of configured Dragonfly threads over all known instances and Kubernetes pods, reachable or not. A pod counts its CPU limit rounded up, or its thread count when it has no limit. ACTIVE: sum of V-CPU Count over the instances answering right now. KUBERNETES: the share from dragonfly-operator pods"></span></h1>
 
 <div class="layout">
   <!-- Left panel: node management -->
@@ -2073,11 +2092,14 @@ async function refreshMetrics() {
   if (!thresholdFormBuilt) buildThresholdForm(d.metrics);
   const count = d.nodes.reduce((sum, n) => sum + n.warnings.length, 0);
   $('warn-count').textContent = count ? `${count} warning${count > 1 ? 's' : ''}` : '';
-  const across = vals => `<b>${vals.reduce((a, b) => a + b, 0)}</b><span style="color:#8b949e;letter-spacing:0">
-    across ${vals.length} of ${d.nodes.length} instance${d.nodes.length === 1 ? '' : 's'}</span>`;
-  const threads = d.nodes.map(n => n.threads).filter(v => v != null);
-  const cpus = d.nodes.map(n => n.alive ? n.series.cpu_count.at(-1) : null).filter(v => v != null);
-  $('fleet-cpu').innerHTML = `FLEET V-CPU TOTAL${across(threads)} &nbsp; ACTIVE FLEET V-CPU TOTAL${across(cpus)}`;
+  const across = (vals, rows, noun) => `<b>${vals.reduce((a, b) => a + b, 0)}</b><span style="color:#8b949e;letter-spacing:0">
+    across ${vals.length} of ${rows.length} ${noun}${rows.length === 1 ? '' : 's'}</span>`;
+  const threads = rows => rows.map(r => r.threads).filter(v => v != null);
+  const cpus = rows => rows.map(r => r.alive ? r.cpu_count : null).filter(v => v != null);
+  const all = d.nodes.map(n => ({threads: n.threads, alive: n.alive, cpu_count: n.series.cpu_count.at(-1)})).concat(d.k8s);
+  $('fleet-cpu').innerHTML = `<div>FLEET V-CPU TOTAL${across(threads(all), all, 'instance')} &nbsp;
+    ACTIVE FLEET V-CPU TOTAL${across(cpus(all), all, 'instance')}</div>` + (d.k8s.length ? `<div>KUBERNETES V-CPU${
+    across(threads(d.k8s), d.k8s, 'pod')} &nbsp; ACTIVE KUBERNETES V-CPU${across(cpus(d.k8s), d.k8s, 'pod')}</div>` : '');
   const el = $('metric-cards');
   if (!d.nodes.length) { el.innerHTML = '<div class="empty-state">No nodes yet.</div>'; return; }
   el.innerHTML = d.nodes.map(n => {
