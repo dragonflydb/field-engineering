@@ -1114,7 +1114,7 @@ k8s_scopes = load_scopes()
 
 def read_scope():
     data = request.json or {}
-    return {"context": data.get("context", "").strip(), "namespace": data.get("namespace", "").strip()}
+    return {"context": data.get("context", "").strip(), "namespace": data.get("namespace", "").strip() or "default"}
 
 
 def save_scopes():
@@ -2084,7 +2084,7 @@ K8S_HTML = """<!DOCTYPE html>
   <h2>Watch a context</h2>
   <div class="form-row">
     <div class="field"><label>Context</label><select id="k-context"></select></div>
-    <div class="field"><label>Namespace</label><input id="k-ns" placeholder="all namespaces" style="width:180px"></div>
+    <div class="field"><label>Namespace</label><input id="k-ns" placeholder="default" title="* watches all namespaces" style="width:180px"></div>
     <button class="btn primary" onclick="addScope()">Add</button>
     <span id="k-msg" style="font-size:12px;color:#f85149;padding-bottom:6px"></span>
   </div>
@@ -2116,7 +2116,7 @@ function instanceRow(scope, i) {
 }
 
 function scopeSection(scope) {
-  const label = `${scope.context} / ${scope.namespace || 'all namespaces'}`;
+  const label = `${scope.context} / ${scope.namespace === '*' ? 'all namespaces' : scope.namespace}`;
   const body = scope.error ? '' : scope.instances.length
     ? scope.instances.map(i => instanceRow(scope, i)).join('')
     : '<div class="empty-state">No Dragonfly instances.</div>';

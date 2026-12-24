@@ -97,7 +97,7 @@ Each node in the node list, and each Kubernetes context's API server, shows how 
 
 ## Kubernetes (dragonfly-operator)
 
-The "Kubernetes →" link in the page header opens a separate page that lists the Dragonfly instances managed by the [dragonfly-operator](https://github.com/dragonflydb/dragonfly-operator), that is, the resources of kind `Dragonfly` (`dragonflies.dragonflydb.io`). Pick a kube context, optionally a namespace (blank means all namespaces), and click "Add". The app saves the watched contexts to `k8s.json` and refreshes them every 5 seconds.
+The "Kubernetes →" link in the page header opens a separate page that lists the Dragonfly instances managed by the [dragonfly-operator](https://github.com/dragonflydb/dragonfly-operator), that is, the resources of kind `Dragonfly` (`dragonflies.dragonflydb.io`). Pick a kube context, a namespace (blank means `default`, `*` means all namespaces), and click "Add". The app saves the watched contexts to `k8s.json` and refreshes them every 5 seconds.
 
 Each instance shows its namespace, phase, ready pods out of `spec.replicas` (one master plus replicas), image, and the client Service address. Click an instance to see its pods with their role, readiness, IP and Kubernetes node. If a context cannot be read, its section shows the error and the other contexts still load.
 

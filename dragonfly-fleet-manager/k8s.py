@@ -32,8 +32,8 @@ def servers():
 
 
 def get(scope, *args):
-    where = ["-n", scope["namespace"]] if scope["namespace"] else ["-A"]
-    return json.loads(kubectl("--context", scope["context"], *where, "get", *args, "-o", "json"))["items"]
+    where = ["-A"] if scope["namespace"] == "*" else ["-n", scope["namespace"]]
+    return json.loads(kubectl("--context", scope["context"], "get", *args, *where, "-o", "json"))["items"]
 
 
 def pod_ready(pod):
