@@ -1194,7 +1194,7 @@ def read_sizing(data):
     if not instances:
         raise ValueError("Instances must be at least 1")
     version = (data.get("version") or "").strip()
-    if version and not re.fullmatch(r"v?\d[\w.-]*", version):
+    if version and not re.fullmatch(k8s.VERSION, version):
         raise ValueError("version must look like v1.2.3")
     cpus = read_number(data, "cpus", "CPUs", float)
     memory_gb = read_number(data, "memory_gb", "Memory (GB)", float)
@@ -1226,7 +1226,7 @@ class ChangeSpec(NamedTuple):
     context: str
     namespace: str
     name: str
-    resource_version: str
+    spec_hash: str  # the spec the form was filled from
     instances: int
     version: str  # "" means the operator's default image
     cpus: float | None
@@ -1236,10 +1236,10 @@ class ChangeSpec(NamedTuple):
 
 def read_change(data):
     """Every field is the full desired value; blank removes it."""
-    resource_version = str(data.get("resource_version") or "").strip()
-    if not resource_version:
-        raise ValueError("missing resource_version; reopen Edit")
-    return ChangeSpec(**read_instance(data), resource_version=resource_version, **read_sizing(data))
+    spec_hash = str(data.get("spec_hash") or "").strip()
+    if not spec_hash:
+        raise ValueError("missing spec_hash; reopen Edit")
+    return ChangeSpec(**read_instance(data), spec_hash=spec_hash, **read_sizing(data))
 
 
 @app.route("/k8s")
@@ -1423,7 +1423,7 @@ def api_k8s_instance():
     try:
         where = read_instance(request.query)
         df = k8s.dragonfly(**where)
-        form = {**where, **k8s.fields(df), "resource_version": df["metadata"]["resourceVersion"],
+        form = {**where, **k8s.fields(df), "spec_hash": k8s.spec_hash(df),
                 "pod_policy": df["spec"].get("podManagementPolicy") or "OrderedReady",
                 "app_secret": k8s.app_secret(df)}
     except (ValueError, RuntimeError) as e:
@@ -1431,32 +1431,41 @@ def api_k8s_instance():
     return json.dumps({"ok": True, "form": form})
 
 
-def planned_change(data):
-    spec = read_change(data)
-    patch, changes = k8s.change(k8s.dragonfly(spec.context, spec.namespace, spec.name), spec)
-    return spec, patch, changes
+def planned_change(spec):
+    return k8s.change(k8s.dragonfly(spec.context, spec.namespace, spec.name), spec)
+
+
+def apply_change(spec):
+    """Patch, retrying once if only status moved since the read."""
+    for retry in (False, True):
+        patch, changes = planned_change(spec)
+        if not changes:
+            raise ValueError("Nothing to change")
+        try:
+            return k8s.patch(spec.context, spec.namespace, spec.name, patch)
+        except RuntimeError as e:
+            if retry or "Conflict" not in str(e):
+                raise
 
 
 @app.route("/api/k8s/change/preview", method="POST")
 def api_k8s_change_preview():
     response.content_type = "application/json"
     try:
-        spec, patch, changes = planned_change(request.json or {})
+        spec = read_change(request.json or {})
+        patch, changes = planned_change(spec)
         if changes:
             k8s.patch(spec.context, spec.namespace, spec.name, patch, "--dry-run=server")
     except (ValueError, RuntimeError) as e:
         return json.dumps({"ok": False, "changes": [], "error": str(e)})
-    return json.dumps({"ok": True, "changes": changes, "error": None})
+    return json.dumps({"ok": True, "changes": changes, "spec_hash": spec.spec_hash, "error": None})
 
 
 @app.route("/api/k8s/change/apply", method="POST")
 def api_k8s_change_apply():
     response.content_type = "application/json"
     try:
-        spec, patch, changes = planned_change(request.json or {})
-        if not changes:
-            return json.dumps({"ok": False, "error": "Nothing to change"})
-        output = k8s.patch(spec.context, spec.namespace, spec.name, patch)
+        output = apply_change(read_change(request.json or {}))
     except (ValueError, RuntimeError) as e:
         return json.dumps({"ok": False, "error": str(e)})
     k8s_wake.set()
@@ -2490,6 +2499,7 @@ K8S_HTML = """<!DOCTYPE html>
         <div class="field"><label>Snapshot schedule</label><input id="e-cron" list="cron-presets" placeholder="none" title="Cron schedule for snapshots, e.g. 0 * * * * for hourly" style="width:110px"></div>
         <div class="field"><label>Pod start</label><span id="e-policy" style="font-size:13px;padding:6px 0"></span></div>
       </div>
+      <div id="e-custom" hidden style="margin-top:4px;font-size:11px;color:#8b949e;font-family:monospace"></div>
       <div class="form-row" style="margin-top:8px">
         <button class="btn" onclick="previewEdit()">Preview</button>
         <button id="e-go" class="btn primary" disabled onclick="applyEdit()" title="Preview the current values first">Apply</button>
@@ -2586,7 +2596,7 @@ function render() {
 }
 
 let target = null;  // { context, namespace, name } of the open drawer
-let resourceVersion = null;
+let specHash = null;
 let edited = null;  // edit form JSON that last previewed cleanly with changes
 
 function toggle(row) {
@@ -2622,7 +2632,9 @@ async function openEdit() {
   const f = await loadInstance();
   if (!f) return;
   $('e-error').textContent = '';
-  resourceVersion = f.resource_version;
+  specHash = f.spec_hash;
+  $('e-custom').hidden = !f.custom_image;
+  $('e-custom').textContent = `Custom image: ${f.custom_image}; a version here replaces it`;
   $('e-instances').value = f.instances ?? '';
   $('e-version').value = f.version;
   $('e-cpus').value = f.cpus ?? '';
@@ -2634,7 +2646,7 @@ async function openEdit() {
 }
 
 function editForm() {
-  return { ...target, resource_version: resourceVersion, instances: $('e-instances').value.trim(),
+  return { ...target, spec_hash: specHash, instances: $('e-instances').value.trim(),
     version: $('e-version').value.trim(), cpus: $('e-cpus').value.trim(), memory_gb: $('e-mem').value.trim(),
     snapshot_cron: $('e-cron').value.trim() };
 }

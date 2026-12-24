@@ -1,6 +1,7 @@
 """Read dragonfly-operator instances (CRD dragonflies.dragonflydb.io) through the local kubectl and kubeconfig."""
 
 import base64
+import hashlib
 import json
 import re
 import subprocess
@@ -9,6 +10,8 @@ import time
 
 TIMEOUT = 10
 FORWARDING = re.compile(r"Forwarding from 127\.0\.0\.1:(\d+)")
+IMAGE_REPO = "docker.dragonflydb.io/dragonflydb/dragonfly"
+VERSION = r"v?\d[\w.-]*"
 
 
 def kubectl(*args, input=None):
@@ -96,7 +99,7 @@ def quantity(x):
 
 
 def image(version):
-    return version and f"docker.dragonflydb.io/dragonflydb/dragonfly:{version}" or None
+    return version and f"{IMAGE_REPO}:{version}" or None
 
 
 def resources(cpus, memory_gb):
@@ -166,15 +169,24 @@ def fields(df):
     """The editable fields of a live Dragonfly, as the form shows them."""
     spec = df["spec"]
     limits = (spec.get("resources") or {}).get("limits") or {}
-    _, colon, tag = (spec.get("image") or "").rpartition(":")
-    return {"instances": spec.get("replicas"), "version": tag if colon and "/" not in tag else "",
+    current = spec.get("image") or ""
+    repo, _, tag = current.rpartition(":")
+    version = tag if repo == IMAGE_REPO and re.fullmatch(VERSION, tag) else ""
+    return {"instances": spec.get("replicas"), "version": version,
+            "custom_image": current if current and not version else None,
             "cpus": cpus(limits["cpu"]) if "cpu" in limits else None,
             "memory_gb": gib(limits["memory"]) if "memory" in limits else None,
             "snapshot_cron": (spec.get("snapshot") or {}).get("cron")}
 
 
+def spec_hash(df):
+    return hashlib.sha256(json.dumps(df["spec"], sort_keys=True).encode()).hexdigest()
+
+
 def change(current, spec):
     """JSON merge patch of the fields spec changes, and rows describing them."""
+    if spec_hash(current) != spec.spec_hash:
+        raise ValueError("The instance changed since you previewed it; reopen Edit")
     old, df, changes = fields(current), {}, []
 
     def differs(field, was, now, restarts):
@@ -200,8 +212,8 @@ def change(current, spec):
         # null removes cron and keeps the volume spec
         df["snapshot"] = {"cron": spec.snapshot_cron}
         differs("snapshot cron", old["snapshot_cron"], spec.snapshot_cron, True)
-    # a stale resourceVersion makes the server refuse it
-    return {"metadata": {"resourceVersion": spec.resource_version}, "spec": df}, changes
+    # guards the window between this read and the patch
+    return {"metadata": {"resourceVersion": current["metadata"]["resourceVersion"]}, "spec": df}, changes
 
 
 def patch(context, namespace, name, body, *flags):
