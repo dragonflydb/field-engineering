@@ -1895,7 +1895,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <details id="cpu-other"><summary id="cpu-other-sum"></summary><div class="inner" id="cpu-other-body"></div></details>
       <div class="note">Configured: each instance's thread count, or a pod's CPU limit rounded up.
         Active: V-CPU Count of the instances answering right now.
-        A down instance whose thread count was never learned adds nothing to configured.</div>
+        Down: configured vCPU of instances not answering, so Configured = Active + Down. A down instance whose thread count was never learned adds nothing and is counted as vCPU unknown.</div>
     </div>
   </details></h1>
 
@@ -2285,9 +2285,13 @@ async function refreshMetrics() {
   const line = (label, value) => `<div class="cpu-line"><span>${label}</span><span>${value}</span></div>`;
   const others = d.nodes.map(n => ({...n, cpu_count: n.series.cpu_count.at(-1)}));
   const fleet = others.concat(d.k8s);
-  const down = fleet.filter(r => !r.alive).length;
-  $('cpu-total').innerHTML = `<span>Total Dragonfly vCPU Usage:<b>${sum(fleet.map(r => r.threads))}</b>configured
-    <span class="muted">(${sum(active(fleet).map(r => r.cpu_count))} active${down ? ` · <span style="color:#d29922">${down} down</span>` : ''})</span></span>`;
+  const down = fleet.filter(r => !r.alive);
+  const unknown = down.filter(r => r.threads == null).length;
+  const amber = s => `<span style="color:#d29922">${s}</span>`;
+  const downNote = !down.length ? '' : ` <span class="muted">(</span>${amber(`${down.length} instance${down.length === 1 ? '' : 's'} down`)}${
+    unknown ? `<span class="muted">, ${down.length === 1 ? '' : `${unknown} with `}vCPU unknown</span>` : ''}<span class="muted">)</span>`;
+  $('cpu-total').innerHTML = `<span>Total Dragonfly vCPU Usage:<b>${sum(fleet.map(r => r.threads))}</b>Configured ·<b>${
+    sum(active(fleet).map(r => r.cpu_count))}</b>Active ·<b>${sum(down.map(r => r.threads))}</b>Down${downNote}</span>`;
   $('cpu-k8s').hidden = !d.k8s.length;
   $('cpu-k8s-sum').innerHTML = `<span>K8s Fleet${usage(d.k8s)}${across(d.k8s, 'pod')}</span>`;
   $('cpu-k8s-body').innerHTML = Object.entries(Object.groupBy(d.k8s, r => r.instance))
