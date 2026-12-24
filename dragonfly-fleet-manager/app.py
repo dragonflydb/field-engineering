@@ -198,7 +198,7 @@ def gib(size):
 def read_tiered_gb(data, ram_gb):
     tiered_gb = int(data.get("tiered_gb") or 0)
     if tiered_gb and not (ram_gb and 0 < tiered_gb <= SSD_PER_RAM * ram_gb):
-        raise ValueError(f"SSD (GB) needs MaxMemory and at most {SSD_PER_RAM}x it")
+        raise ValueError(f"SSD (GB) needs a memory limit and at most {SSD_PER_RAM}x it")
     return tiered_gb
 
 
@@ -1152,6 +1152,7 @@ class CreateSpec(NamedTuple):
     password: str | None
     snapshot_cron: str | None
     snapshot_gb: int | None
+    tiered_gb: int | None
     pod_policy: Literal["OrderedReady", "Parallel"]
     service_type: Literal["ClusterIP", "LoadBalancer", "NodePort"]
     pull_policy: Literal["Always", "IfNotPresent"]
@@ -1217,6 +1218,7 @@ def read_create(data):
         raise ValueError("Snapshot schedule needs a snapshot volume")
     return CreateSpec(
         **read_instance(data), **sizing, password=read_password(data) or None, snapshot_gb=snapshot_gb,
+        tiered_gb=read_tiered_gb(data, sizing["memory_gb"]) or None,
         pod_policy=read_choice(data, "pod_policy", ("OrderedReady", "Parallel")),
         service_type=read_choice(data, "service_type", ("ClusterIP", "LoadBalancer", "NodePort")),
         pull_policy=read_choice(data, "pull_policy", ("Always", "IfNotPresent")))
@@ -2462,6 +2464,7 @@ K8S_HTML = """<!DOCTYPE html>
         <div class="field"><label>Version</label><input id="c-version" placeholder="operator default" style="width:120px"></div>
         <div class="field"><label>CPUs</label><input id="c-cpus" placeholder="no limit" title="CPU request and limit per pod; Dragonfly runs one thread per CPU" style="width:70px"></div>
         <div class="field"><label>Memory (GB)</label><input id="c-mem" placeholder="no limit" title="Memory request and limit per pod; needs CPUs, 256MB per CPU from 80% of it" style="width:80px"></div>
+        <div class="field"><label>SSD (GB)</label><input id="c-ssd" placeholder="none" title="Tiered storage volume per pod, at most 8x Memory" style="width:70px"></div>
         <div class="field"><label>Password</label><input id="c-pw" type="password" placeholder="none" title="Stored as the Secret <name>-password" style="width:110px"></div>
         <div class="field"><label>Snapshot schedule</label><input id="c-cron" list="cron-presets" placeholder="none" title="Cron schedule for snapshots, e.g. 0 * * * * for hourly" style="width:110px"></div>
         <div class="field"><label>Snapshot volume (GB)</label><input id="c-snap-gb" placeholder="none" title="A PersistentVolumeClaim per pod for snapshots" style="width:80px"></div>
@@ -2498,6 +2501,7 @@ K8S_HTML = """<!DOCTYPE html>
         <div class="field"><label>Version</label><input id="e-version" placeholder="operator default" style="width:120px"></div>
         <div class="field"><label>CPUs</label><input id="e-cpus" placeholder="no limit" title="CPU request and limit per pod; Dragonfly runs one thread per CPU" style="width:70px"></div>
         <div class="field"><label>Memory (GB)</label><input id="e-mem" placeholder="no limit" title="Memory request and limit per pod; needs CPUs, 256MB per CPU from 80% of it" style="width:80px"></div>
+        <div class="field"><label>SSD</label><span id="e-ssd" style="font-size:13px;padding:6px 0"></span></div>
         <div class="field"><label>Snapshot schedule</label><input id="e-cron" list="cron-presets" placeholder="none" title="Cron schedule for snapshots, e.g. 0 * * * * for hourly" style="width:110px"></div>
         <div class="field"><label>Pod start</label><span id="e-policy" style="font-size:13px;padding:6px 0"></span></div>
       </div>
@@ -2514,9 +2518,9 @@ K8S_HTML = """<!DOCTYPE html>
   <details id="d-box">
     <summary>Delete</summary>
     <div class="inner" id="d-form">
-      <div>Deletes the Dragonfly <b id="d-name"></b> and its pods. The password Secret and snapshot volumes are kept unless you tick the boxes below.</div>
+      <div>Deletes the Dragonfly <b id="d-name"></b> and its pods. The password Secret and snapshot and SSD volumes are kept unless you tick the boxes below.</div>
       <label id="d-secret-row" style="display:block;margin-top:8px"><input type="checkbox" id="d-secret"> Also delete Secret <span id="d-secret-name"></span></label>
-      <label style="display:block;margin-top:4px"><input type="checkbox" id="d-volumes"> Also delete snapshot volumes (data is lost)</label>
+      <label style="display:block;margin-top:4px"><input type="checkbox" id="d-volumes"> Also delete snapshot and SSD volumes (data is lost)</label>
       <div class="form-row" style="margin-top:8px">
         <input id="d-confirm" style="width:220px">
         <button id="d-go" class="btn danger" disabled onclick="deleteInstance()">Delete</button>
@@ -2643,6 +2647,7 @@ async function openEdit() {
   $('e-mem').value = f.memory_gb ?? '';
   $('e-cron').value = f.snapshot_cron ?? '';
   $('e-policy').textContent = `${f.pod_policy} (fixed at creation)`;
+  $('e-ssd').textContent = f.tiered_gb ? `${f.tiered_gb} GB (fixed at creation)` : 'none';
   edited = null;
   editChanged();
 }
@@ -2734,7 +2739,7 @@ let previewed = null;  // form JSON that last previewed cleanly
 function createForm() {
   return { context: $('c-context').value, namespace: $('c-ns').value.trim(), name: $('c-name').value.trim(),
     instances: $('c-instances').value.trim(), version: $('c-version').value.trim(), cpus: $('c-cpus').value.trim(), memory_gb: $('c-mem').value.trim(),
-    password: $('c-pw').value, snapshot_cron: $('c-cron').value.trim(), snapshot_gb: $('c-snap-gb').value.trim(),
+    tiered_gb: $('c-ssd').value.trim(), password: $('c-pw').value, snapshot_cron: $('c-cron').value.trim(), snapshot_gb: $('c-snap-gb').value.trim(),
     pod_policy: $('c-policy').value, service_type: $('c-service').value, pull_policy: $('c-pull').value };
 }
 

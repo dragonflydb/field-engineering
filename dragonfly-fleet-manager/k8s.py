@@ -131,6 +131,11 @@ def manifest(spec, mask=False):
         if spec.snapshot_gb:
             df["snapshot"]["persistentVolumeClaimSpec"] = {
                 "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": f"{spec.snapshot_gb}Gi"}}}
+    if spec.tiered_gb:
+        df["tiering"] = {"persistentVolumeClaimSpec": {
+            "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": f"{spec.tiered_gb}Gi"}}}}
+        # unset, Dragonfly sizes the file from the node's whole disk
+        df["args"] = [f"--tiered_max_file_size={spec.tiered_gb}G"]
     if spec.service_type != "ClusterIP":
         df["serviceSpec"] = {"type": spec.service_type}
     objects.append({"apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly", "metadata": meta, "spec": df})
@@ -165,6 +170,12 @@ def app_secret(df):
     return name if ref.get("name") == name else None
 
 
+def tiered_gb(spec):
+    storage = (((spec.get("tiering") or {}).get("persistentVolumeClaimSpec") or {})
+               .get("resources") or {}).get("requests", {}).get("storage")
+    return storage and gib(storage)
+
+
 def fields(df):
     """The editable fields of a live Dragonfly, as the form shows them."""
     spec = df["spec"]
@@ -176,7 +187,7 @@ def fields(df):
             "custom_image": current if current and not version else None,
             "cpus": cpus(limits["cpu"]) if "cpu" in limits else None,
             "memory_gb": gib(limits["memory"]) if "memory" in limits else None,
-            "snapshot_cron": (spec.get("snapshot") or {}).get("cron")}
+            "snapshot_cron": (spec.get("snapshot") or {}).get("cron"), "tiered_gb": tiered_gb(spec)}
 
 
 def spec_hash(df):
