@@ -105,10 +105,22 @@ Each pod also shows live metrics: memory used, ops/sec, CPU and clients, with sp
 
 The page needs:
 - `kubectl` on the `PATH` of the machine running this app
-- a context in your kubeconfig that can read `dragonflies` and `pods`
+- a context in your kubeconfig that can read `dragonflies`, `pods` and `secrets`, and can create `dragonflies` and `secrets` to use "＋ Create instance"
 - the dragonfly-operator installed in that cluster
 
-The page is read-only. Operator pods never appear in the node list or in `nodes.json`: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it.
+"＋ Create instance" creates a new `Dragonfly` resource for the operator to run. Its fields:
+- **Context** and **Namespace** (blank means `default`).
+- **Name**: lowercase letters, digits and `-`, at most 40 characters.
+- **Instances**: the total number of pods, one master plus replicas (default 2).
+- **Version**: a Dragonfly release such as `v1.2.3`. Blank uses the operator's default image.
+- **CPUs** and **Memory (GB)**: the request and limit for each pod. Blank means no limit. Dragonfly runs one thread per CPU and each thread needs 256MB of its maxmemory, which is 80% of the memory limit. So Memory requires CPUs, and 1 GB allows at most 3 CPUs.
+- **Password**: stored as the Secret `<name>-password` and referenced from `spec.authentication.passwordFromSecret`.
+- **Snapshot schedule** (cron) and **Snapshot volume (GB)**: a volume gives each pod a PersistentVolumeClaim for snapshots, so they survive pod restarts.
+- **Advanced**: "Pod start" (`OrderedReady` or `Parallel`, which cannot be changed after creation), "Service type", and "Image pull policy". `IfNotPresent` uses images already on the nodes.
+
+"Preview" shows the YAML with the password as `***`, and validates it against the cluster with a server-side dry run, so the cluster's own errors appear before anything is created. "Create" is enabled only after a preview of the current values succeeds. It uses `kubectl create`, never `apply`, so an existing name fails instead of being overwritten. After a create, the app watches the instance's namespace if no watched scope already covers it.
+
+The page does not change an instance after it is created. Operator pods never appear in the node list or in `nodes.json`: the operator owns their pods and picks their master, so the node list's Replicate, Promote and Stop actions would fight it.
 
 ## License
 

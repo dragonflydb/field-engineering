@@ -4,6 +4,7 @@
 import atexit
 import ipaddress
 import json
+import math
 import os
 import re
 import signal
@@ -16,7 +17,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, NamedTuple
+from typing import Callable, Literal, NamedTuple
 
 import redis
 from redis.backoff import NoBackoff
@@ -211,6 +212,7 @@ def read_ssd_path(data, tiered_gb):
 
 
 DEFAULT_KEEP = 24
+CRON = r"[\w*/,?-]+( [\w*/,?-]+){4,6}"
 
 
 def read_bgsave(data):
@@ -218,7 +220,7 @@ def read_bgsave(data):
     cron = " ".join(data.get("bgsave_cron", "").split())
     if path and not re.fullmatch(ABS_PATH, path):
         raise ValueError("BGSAVE path must be absolute, without spaces")
-    if cron and not re.fullmatch(r"[\w*/,?-]+( [\w*/,?-]+){4,6}", cron):
+    if cron and not re.fullmatch(CRON, cron):
         raise ValueError("BGSAVE cron needs 5 to 7 fields, e.g. 0 * * * *")
     keep = int(data.get("bgsave_keep") or DEFAULT_KEEP)
     if keep < 1:
@@ -1135,6 +1137,75 @@ def save_scopes():
         json.dump(k8s_scopes, f)
 
 
+class CreateSpec(NamedTuple):
+    context: str
+    namespace: str
+    name: str
+    instances: int  # total pods: one master plus replicas
+    version: str  # "" means the operator's default image
+    cpus: float | None
+    memory_gb: float | None
+    password: str | None
+    snapshot_cron: str | None
+    snapshot_gb: int | None
+    pod_policy: Literal["OrderedReady", "Parallel"]
+    service_type: Literal["ClusterIP", "LoadBalancer", "NodePort"]
+    pull_policy: Literal["Always", "IfNotPresent"]
+
+
+def read_number(data, field, label, kind):
+    raw = str(data.get(field) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = kind(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise ValueError(f"{label} must be a positive {'whole ' if kind is int else ''}number")
+    return value
+
+
+def read_choice(data, field, choices):
+    value = data.get(field) or choices[0]
+    if value not in choices:
+        raise ValueError(f"{field} must be one of {', '.join(choices)}")
+    return value
+
+
+def read_create(data):
+    context = (data.get("context") or "").strip()
+    if not context:
+        raise ValueError("pick a kube context")
+    name = (data.get("name") or "").strip()
+    # 40 leaves room for StatefulSet pod and PVC suffixes
+    if len(name) > 40 or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", name):
+        raise ValueError("name must be lowercase letters, digits and '-', at most 40 characters")
+    instances = read_number(data, "instances", "Instances", int)
+    if not instances:
+        raise ValueError("Instances must be at least 1")
+    version = (data.get("version") or "").strip()
+    if version and not re.fullmatch(r"v?\d[\w.-]*", version):
+        raise ValueError("version must look like v1.2.3")
+    cpus = read_number(data, "cpus", "CPUs", float)
+    memory_gb = read_number(data, "memory_gb", "Memory (GB)", float)
+    # a thread per CPU, 256MB each; maxmemory is 80%
+    if memory_gb and not (cpus and math.ceil(cpus) <= memory_gb * 0.8 * 4):
+        raise ValueError(f"Memory needs CPUs set, at most {int(memory_gb * 0.8 * 4)} for {memory_gb:g} GB "
+                         "(Dragonfly needs 256MB per CPU)")
+    cron = " ".join((data.get("snapshot_cron") or "").split())
+    if cron and not re.fullmatch(CRON, cron):
+        raise ValueError("Snapshot schedule needs 5 to 7 cron fields, e.g. 0 * * * *")
+    return CreateSpec(
+        context=context, namespace=(data.get("namespace") or "").strip() or "default", name=name,
+        instances=instances, version=version and "v" + version.lstrip("v"),
+        cpus=cpus, memory_gb=memory_gb, password=read_password(data) or None,
+        snapshot_cron=cron or None, snapshot_gb=read_number(data, "snapshot_gb", "Snapshot volume (GB)", int),
+        pod_policy=read_choice(data, "pod_policy", ("OrderedReady", "Parallel")),
+        service_type=read_choice(data, "service_type", ("ClusterIP", "LoadBalancer", "NodePort")),
+        pull_policy=read_choice(data, "pull_policy", ("Always", "IfNotPresent")))
+
+
 @app.route("/k8s")
 def k8s_page():
     return K8S_HTML
@@ -1267,6 +1338,32 @@ def api_k8s_add_scope():
         save_scopes()
         k8s_wake.set()
     return json.dumps({"ok": True})
+
+
+@app.route("/api/k8s/preview", method="POST")
+def api_k8s_preview():
+    response.content_type = "application/json"
+    try:
+        spec = read_create(request.json or {})
+    except ValueError as e:
+        return json.dumps({"ok": False, "yaml": "", "error": str(e)})
+    result = k8s.preview(spec.context, k8s.manifest(spec, mask=True))
+    return json.dumps({"ok": not result["error"], **result})
+
+
+@app.route("/api/k8s/create", method="POST")
+def api_k8s_create():
+    response.content_type = "application/json"
+    try:
+        spec = read_create(request.json or {})
+        output = k8s.create(spec.context, k8s.manifest(spec))
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    if not any(s["context"] == spec.context and s["namespace"] in (spec.namespace, "*") for s in k8s_scopes):
+        k8s_scopes.append({"context": spec.context, "namespace": spec.namespace})
+        save_scopes()
+    k8s_wake.set()
+    return json.dumps({"ok": True, "output": output})
 
 
 @app.route("/api/k8s/scopes/remove", method="POST")
@@ -1576,6 +1673,14 @@ setInterval(refresh, 5000);
 </body>
 </html>"""
 
+CRON_PRESETS = """    <datalist id="cron-presets">
+      <option value="*/15 * * * *">every 15 minutes</option>
+      <option value="0 * * * *">hourly</option>
+      <option value="0 */6 * * *">every 6 hours</option>
+      <option value="0 2 * * *">daily at 02:00</option>
+    </datalist>
+"""
+
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1656,13 +1761,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </details>
 
-    <datalist id="cron-presets">
-      <option value="*/15 * * * *">every 15 minutes</option>
-      <option value="0 * * * *">hourly</option>
-      <option value="0 */6 * * *">every 6 hours</option>
-      <option value="0 2 * * *">daily at 02:00</option>
-    </datalist>
-
+""" + CRON_PRESETS + """
     <details>
       <summary>Change host address</summary>
       <div class="inner"><div class="form-row">
@@ -2182,6 +2281,9 @@ K8S_HTML = """<!DOCTYPE html>
   .metric-cards { margin-top: 0; }
   .metric-card-head a { margin-left: auto; color: #58a6ff; font-family: system-ui, sans-serif; font-size: 12px; text-decoration: none; }
   .pod-sub { color: #8b949e; font-size: 11px; font-family: monospace; margin: -4px 0 8px; }
+  .c-out { margin-top: 8px; background: #010409; border: 1px solid #30363d; border-radius: 6px; padding: 12px;
+           font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 360px; overflow-y: auto; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
 </style>
 </head>
 <body>
@@ -2194,9 +2296,47 @@ K8S_HTML = """<!DOCTYPE html>
     <button class="btn primary" onclick="addScope()">Add</button>
     <span id="k-msg" style="font-size:12px;color:#f85149;padding-bottom:6px"></span>
   </div>
-  <div style="margin-top:8px;font-size:11px;color:#8b949e">Lists instances of the dragonfly-operator's Dragonfly resource, with live metrics through kubectl port-forward. Read-only: the operator owns these pods.</div>
+  <div style="margin-top:8px;font-size:11px;color:#8b949e">Lists instances of the dragonfly-operator's Dragonfly resource, with live metrics through kubectl port-forward. The operator owns these pods.</div>
 </div>
-<div id="scopes"><div class="section empty-state">Loading…</div></div>
+<div class="section">
+  <details id="c-create">
+    <summary>＋ Create instance</summary>
+    <div class="inner" id="c-form">
+      <div class="form-row">
+        <div class="field"><label>Context</label><select id="c-context"></select></div>
+        <div class="field"><label>Namespace</label><input id="c-ns" placeholder="default" style="width:140px"></div>
+        <div class="field"><label>Name</label><input id="c-name" placeholder="e.g. cache" title="Lowercase letters, digits and -, at most 40 characters" style="width:160px"></div>
+        <div class="field"><label>Instances <span id="c-hint"></span></label><input id="c-instances" value="2" title="Total pods: one master plus replicas" style="width:60px"></div>
+        <div class="field"><label>Version</label><input id="c-version" placeholder="operator default" style="width:120px"></div>
+        <div class="field"><label>CPUs</label><input id="c-cpus" placeholder="no limit" title="CPU request and limit per pod; Dragonfly runs one thread per CPU" style="width:70px"></div>
+        <div class="field"><label>Memory (GB)</label><input id="c-mem" placeholder="no limit" title="Memory request and limit per pod; needs CPUs, 256MB per CPU from 80% of it" style="width:80px"></div>
+        <div class="field"><label>Password</label><input id="c-pw" type="password" placeholder="none" title="Stored as the Secret <name>-password" style="width:110px"></div>
+        <div class="field"><label>Snapshot schedule</label><input id="c-cron" list="cron-presets" placeholder="none" title="Cron schedule for snapshots, e.g. 0 * * * * for hourly" style="width:110px"></div>
+        <div class="field"><label>Snapshot volume (GB)</label><input id="c-snap-gb" placeholder="none" title="A PersistentVolumeClaim per pod for snapshots" style="width:80px"></div>
+      </div>
+      <details style="margin-top:8px">
+        <summary>Advanced</summary>
+        <div class="inner"><div class="form-row">
+          <div class="field"><label>Pod start</label><select id="c-policy" title="Cannot be changed after creation">
+            <option value="OrderedReady">OrderedReady (one at a time)</option><option value="Parallel">Parallel</option></select></div>
+          <div class="field"><label>Service type</label><select id="c-service">
+            <option>ClusterIP</option><option>LoadBalancer</option><option>NodePort</option></select></div>
+          <div class="field"><label>Image pull policy</label><select id="c-pull" title="IfNotPresent uses images already on the nodes">
+            <option>Always</option><option>IfNotPresent</option></select></div>
+        </div>
+        <div style="margin-top:8px;font-size:11px;color:#8b949e">Pod start cannot be changed after creation.</div></div>
+      </details>
+      <div class="form-row" style="margin-top:8px">
+        <button class="btn" onclick="previewCreate()">Preview</button>
+        <button id="c-go" class="btn primary" disabled onclick="createInstance()" title="Preview the current values first">Create</button>
+      </div>
+      <div id="c-error" style="margin-top:8px;font-size:12px;color:#f85149;white-space:pre-wrap"></div>
+      <pre id="c-yaml" class="c-out" hidden></pre>
+    </div>
+  </details>
+  <div id="c-result" class="c-out" hidden></div>
+</div>
+""" + CRON_PRESETS + """<div id="scopes"><div class="section empty-state">Loading…</div></div>
 <script>
 """ + PAGE_JS + """
 const PHASE_BADGE = { Ready: 'ready', RollingUpdate: 'busy', Configuring: 'busy', NotReady: 'bad' };
@@ -2277,7 +2417,7 @@ async function refresh() {
 async function loadContexts() {
   const d = await api('GET', '/api/k8s/contexts');
   if (!d.ok) { $('k-msg').textContent = d.error; return; }
-  $('k-context').innerHTML = d.contexts.map(c => `<option>${escHtml(c)}</option>`).join('');
+  $('k-context').innerHTML = $('c-context').innerHTML = d.contexts.map(c => `<option>${escHtml(c)}</option>`).join('');
   if (!d.contexts.length) $('k-msg').textContent = 'No contexts in your kubeconfig.';
 }
 
@@ -2287,12 +2427,56 @@ async function addScope() {
   refresh();
 }
 
+let previewed = null;  // form JSON that last previewed cleanly
+
+function createForm() {
+  return { context: $('c-context').value, namespace: $('c-ns').value.trim(), name: $('c-name').value.trim(),
+    instances: $('c-instances').value.trim(), version: $('c-version').value.trim(), cpus: $('c-cpus').value.trim(), memory_gb: $('c-mem').value.trim(),
+    password: $('c-pw').value, snapshot_cron: $('c-cron').value.trim(), snapshot_gb: $('c-snap-gb').value.trim(),
+    pod_policy: $('c-policy').value, service_type: $('c-service').value, pull_policy: $('c-pull').value };
+}
+
+function formChanged() {
+  const n = parseInt($('c-instances').value, 10);
+  $('c-hint').textContent = n >= 1 ? `(1 master + ${n - 1} replica${n === 2 ? '' : 's'})` : '';
+  $('c-go').disabled = previewed !== JSON.stringify(createForm());
+}
+
+async function previewCreate() {
+  const body = createForm();
+  $('c-result').hidden = true;
+  $('c-error').textContent = 'Validating against the cluster…';
+  const d = await api('POST', '/api/k8s/preview', body);
+  $('c-error').textContent = d.error || '';
+  $('c-yaml').textContent = d.yaml;
+  $('c-yaml').hidden = !d.yaml;
+  previewed = d.ok ? JSON.stringify(body) : null;
+  formChanged();
+}
+
+async function createInstance() {
+  $('c-go').disabled = true;
+  const d = await api('POST', '/api/k8s/create', createForm());
+  previewed = null;
+  if (!d.ok) { $('c-error').textContent = d.error; return; }
+  $('c-error').textContent = '';
+  $('c-yaml').hidden = true;
+  $('c-create').open = false;
+  $('c-result').textContent = d.output;
+  $('c-result').hidden = false;
+  refresh();
+}
+
+$('c-form').addEventListener('input', formChanged);
+$('c-form').addEventListener('change', formChanged);
+
 async function removeScope(context, namespace) {
   await api('POST', '/api/k8s/scopes/remove', { context, namespace });
   refresh();
 }
 
 loadContexts();
+formChanged();
 refresh();
 setInterval(refresh, 5000);
 </script>

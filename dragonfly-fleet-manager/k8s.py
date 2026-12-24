@@ -11,16 +11,16 @@ TIMEOUT = 10
 FORWARDING = re.compile(r"Forwarding from 127\.0\.0\.1:(\d+)")
 
 
-def kubectl(*args):
+def kubectl(*args, input=None):
     try:
-        r = subprocess.run(["kubectl", *args], capture_output=True, text=True, timeout=TIMEOUT)
+        r = subprocess.run(["kubectl", *args], input=input, capture_output=True, text=True, timeout=TIMEOUT)
     except FileNotFoundError:
         raise RuntimeError("kubectl not found in $PATH")
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"kubectl timed out after {TIMEOUT}s")
     if r.returncode != 0:
         err = r.stderr.strip() or f"kubectl exited {r.returncode}"
-        if 'resource type "dragonflies"' in err:
+        if 'resource type "dragonflies"' in err or 'no matches for kind "Dragonfly"' in err:
             raise RuntimeError("Dragonfly operator CRD not installed")
         raise RuntimeError(err)
     return r.stdout
@@ -72,6 +72,57 @@ def instances(scope):
 def secret(context, namespace, ref):
     data = json.loads(kubectl("--context", context, "-n", namespace, "get", "secret", ref["name"], "-o", "json"))
     return base64.b64decode(data["data"][ref["key"]]).decode()
+
+
+def quantity(x):
+    return str(int(x) if x.is_integer() else x)
+
+
+def manifest(spec, mask=False):
+    """Secret (when a password is set), then Dragonfly, for a CreateSpec."""
+    meta = {"name": spec.name, "namespace": spec.namespace}
+    objects, df = [], {"replicas": spec.instances, "podManagementPolicy": spec.pod_policy,
+                       "imagePullPolicy": spec.pull_policy}
+    if spec.version:
+        df["image"] = f"docker.dragonflydb.io/dragonflydb/dragonfly:{spec.version}"
+    limits = {**({"cpu": quantity(spec.cpus)} if spec.cpus else {}),
+              **({"memory": quantity(spec.memory_gb) + "Gi"} if spec.memory_gb else {})}
+    if limits:
+        df["resources"] = {"requests": limits, "limits": limits}
+    if spec.password:
+        secret = f"{spec.name}-password"
+        objects.append({"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+                        "metadata": {**meta, "name": secret},
+                        "stringData": {"password": "***" if mask else spec.password}})
+        df["authentication"] = {"passwordFromSecret": {"name": secret, "key": "password"}}
+    if spec.snapshot_cron or spec.snapshot_gb:
+        df["snapshot"] = {}
+        if spec.snapshot_cron:
+            df["snapshot"]["cron"] = spec.snapshot_cron
+        if spec.snapshot_gb:
+            df["snapshot"]["persistentVolumeClaimSpec"] = {
+                "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": f"{spec.snapshot_gb}Gi"}}}
+    if spec.service_type != "ClusterIP":
+        df["serviceSpec"] = {"type": spec.service_type}
+    objects.append({"apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly", "metadata": meta, "spec": df})
+    return objects
+
+
+def create(context, objects, *flags):
+    """Uses create, not apply, so existing names fail."""
+    doc = json.dumps({"apiVersion": "v1", "kind": "List", "items": objects})
+    return kubectl("--context", context, "create", *flags, "-f", "-", input=doc)
+
+
+def preview(context, masked):
+    """YAML of masked objects, plus the server dry-run error."""
+    text = ""
+    try:
+        text = create(context, masked, "--dry-run=client", "-o", "yaml")
+        create(context, masked, "--dry-run=server")
+        return {"yaml": text, "error": None}
+    except RuntimeError as e:
+        return {"yaml": text, "error": str(e)}
 
 
 class Forward:
