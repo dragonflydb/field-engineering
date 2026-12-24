@@ -247,12 +247,14 @@ def delete(context, namespace, name, secret, volumes):
 class Forward:
     """A kubectl port-forward to one pod; port is set once kubectl reports it."""
 
-    def __init__(self, context, namespace, pod, uid, remote_port, restarts):
+    def __init__(self, context, namespace, pod, uid, remote_port, restarts, error=None):
         self.uid, self.restarts, self.started, self.port = uid, restarts, time.time(), None
+        self.previous, self.last = error, None
         self.proc = subprocess.Popen(
             ["kubectl", "--context", context, "-n", namespace, "port-forward", f"pod/{pod}", f":{remote_port}",
              "--address", "127.0.0.1"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
 
     def _read(self):
         # kubectl logs each connection; draining keeps it from blocking
@@ -261,6 +263,17 @@ class Forward:
                 m = FORWARDING.match(line)
                 if m:
                     self.port = int(m.group(1))
+                elif line.strip() and not line.startswith(("Forwarding from", "Handling connection")):
+                    self.last = line.strip()
+
+    def error(self):
+        """Why this forward failed, else the previous one's until a port is up."""
+        if self.broken():
+            code = self.proc.poll()
+            if code is not None:
+                self.reader.join(1)  # read kubectl's final lines
+            return self.last or (f"kubectl exited {code}" if code is not None else f"no port after {TIMEOUT}s")
+        return None if self.port else self.previous
 
     def broken(self):
         return self.proc.poll() is not None or (self.port is None and time.time() - self.started > TIMEOUT)

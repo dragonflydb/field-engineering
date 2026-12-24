@@ -44,6 +44,7 @@ processes = {}  # (host, port) -> {proc, pid}
 jobs = {}  # id -> {log: [str], done: bool, ok: bool}, for long-running remote installs
 alive = {}  # (host, port) -> bool, refreshed in the background by poll_nodes()
 last_info = {}  # (host, port) -> INFO from the latest poll, for nodes that answered
+probe_errors = {}  # (host, port) -> why the latest INFO failed
 history = {}  # (host, port) -> deque of {metric name: value}, newest last
 pruned = {}  # (host, port) -> {file, time, output or error}
 # operator pod key -> forwarded addr, password and forward state
@@ -405,21 +406,25 @@ def sample(cur, prev, dt):
 
 
 def probe(key):
+    """INFO and None, or None and why it failed."""
     try:
         conn = connect(*key, 1)
         # default INFO omits these sections
-        return {**conn.info(), **conn.info("tiered", "persistence")}
-    except Exception:
-        return None
+        return {**conn.info(), **conn.info("tiered", "persistence")}, None
+    except Exception as e:
+        message, secret = str(e) or type(e).__name__, (find_target(key) or {}).get("password")
+        return None, message.replace(secret, "***") if secret else message
 
 
 def poll_nodes():
-    global alive, last_info
+    global alive, last_info, probe_errors
     previous = {}  # (host, port) -> (time, INFO)
     with ThreadPoolExecutor(max_workers=32) as pool:
         while True:
             keys = [node_key(n) for n in nodes] + list(k8s_targets)
-            infos = dict(zip(keys, pool.map(probe, keys)))
+            results = dict(zip(keys, pool.map(probe, keys)))
+            infos = {k: info for k, (info, _) in results.items()}
+            probe_errors = {k: error for k, (_, error) in results.items() if error}
             now = time.time()
             alive = {k: info is not None for k, info in infos.items()}
             for k in set(history) - set(keys):
@@ -1284,10 +1289,14 @@ def pod_key(context, namespace, pod):
 
 
 def password(context, namespace, ref):
+    """The Secret's value and None, or None and why it couldn't be read."""
     try:
-        return k8s.secret(context, namespace, ref) if ref else None
-    except (RuntimeError, KeyError, ValueError):
-        return None  # --admin_nopass pods still answer without AUTH
+        return (k8s.secret(context, namespace, ref) if ref else None), None
+    except KeyError as e:
+        return None, f"Secret {ref['name']}: no key {e}"
+    except (RuntimeError, ValueError) as e:
+        # --admin_nopass pods still answer without AUTH
+        return None, f"Secret {ref['name']}: {e}"
 
 
 def reconcile(desired):
@@ -1300,13 +1309,20 @@ def reconcile(desired):
             f = forwards.get(key)
             # a new uid means the pod was recreated; the old forward is dead
             if not f or f.broken() or f.uid != pod["uid"]:
+                previous = f and f.error()
                 if f:
                     f.stop()
                 f = forwards[key] = k8s.Forward(pod["context"], pod["namespace"], pod["pod"], pod["uid"],
-                                                ADMIN_PORT, f.restarts + 1 if f else 0)
+                                                ADMIN_PORT, f.restarts + 1 if f else 0, previous)
             state = "up" if f.port else "reconnecting" if f.restarts else "connecting"
+            forward_error = f.error()
+            # INFO through a forward that isn't up only says so
+            info_error = f.port and probe_errors.get(key) and f"INFO: {probe_errors[key]}"
+            # an unreadable Secret is the root cause when a restarted pod can't start
+            error = None if alive.get(key) else pod["secret_error"] or (
+                forward_error and f"port-forward: {forward_error}") or info_error or None
             targets[key] = {**pod, "addr": ("127.0.0.1", f.port) if f.port else None,
-                            "state": state, "restarts": f.restarts}
+                            "state": state, "restarts": f.restarts, "error": error}
         return targets
 
 
@@ -1332,11 +1348,11 @@ def k8s_loop():
             desired = {}
             for scope in good.values():
                 for i in scope["instances"]:
-                    secret = password(scope["context"], i["namespace"], i["auth"])
+                    secret, secret_error = password(scope["context"], i["namespace"], i["auth"])
                     for p in i["pods"]:
                         desired[pod_key(scope["context"], i["namespace"], p["name"])] = {
                             "context": scope["context"], "namespace": i["namespace"], "instance": i["name"],
-                            "pod": p["name"], "uid": p["uid"], "password": secret,
+                            "pod": p["name"], "uid": p["uid"], "password": secret, "secret_error": secret_error,
                             "tiered_gb": i["tiered_gb"]}
             k8s_targets = reconcile(desired)
             k8s_view = view
@@ -1365,9 +1381,10 @@ def k8s_cpu_rows():
 
 def pod_status(context, namespace, p):
     key = pod_key(context, namespace, p["name"])
-    t = k8s_targets.get(key) or {"state": "connecting", "restarts": 0}
+    t = k8s_targets.get(key) or {"state": "connecting", "restarts": 0, "error": None}
     n = find_target(key) or {"host": key[0], "port": ADMIN_PORT, "runtime": "k8s", "addr": None}
-    return {**p, "key": key[0], "state": t["state"], "restarts": t["restarts"], "metrics": node_metrics(n, METRICS)}
+    return {**p, "key": key[0], "state": t["state"], "restarts": t["restarts"], "error": t["error"],
+            "metrics": node_metrics(n, METRICS)}
 
 
 def k8s_pods():
@@ -1379,7 +1396,7 @@ def k8s_pods():
                 s = pod_status(scope["context"], i["namespace"], p)
                 pods[s["key"]] = {**s["metrics"], "name": p["name"], "role": p["role"],
                                   "instance": instance_label(scope["context"], i),
-                                  "state": s["state"], "restarts": s["restarts"]}
+                                  "state": s["state"], "restarts": s["restarts"], "error": s["error"]}
     return list(pods.values())
 
 
@@ -1617,6 +1634,7 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
   .metric-card.clickable { cursor: pointer; }
   .metric-card.clickable:hover { border-color: #58a6ff; }
   .metric-card.down { opacity: .55; }
+  .pod-error { margin: -4px 0 8px; color: #f85149; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .metric-card-head { display: flex; align-items: center; gap: 8px; font-family: monospace; font-size: 13px; margin-bottom: 8px; }
   .tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
   .tile { padding: 6px 8px; border-radius: 4px; background: #0d1117; border: 1px solid transparent; }
@@ -1634,7 +1652,7 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
 PAGE_JS = """const $ = id => document.getElementById(id);
 
 function escHtml(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
 async function api(method, path, body) {
@@ -1721,6 +1739,12 @@ function forwardBadge(p) {
   if (p.state === 'reconnecting')
     return `<span class="badge warn" title="${escHtml(`port-forward dropped ${p.restarts} time${p.restarts === 1 ? '' : 's'}; restarting. ${VIA}`)}">reconnecting</span>`;
   return `<span class="badge" title="${escHtml(`Starting kubectl port-forward. ${VIA}`)}">connecting</span>`;
+}
+
+function podError(p, alive) {
+  if (!p.error || (alive && p.state === 'up')) return '';
+  const short = p.error.length > 140 ? p.error.slice(0, 139) + '…' : p.error;
+  return `<div class="pod-error" title="${escHtml(p.error)}">${escHtml(short)}</div>`;
 }
 
 function podHead(name, role, forward) {
@@ -1870,7 +1894,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <details id="cpu-k8s"><summary id="cpu-k8s-sum"></summary><div class="inner" id="cpu-k8s-body"></div></details>
       <details id="cpu-other"><summary id="cpu-other-sum"></summary><div class="inner" id="cpu-other-body"></div></details>
       <div class="note">Configured: each instance's thread count, or a pod's CPU limit rounded up.
-        Active: V-CPU Count of the instances answering right now.</div>
+        Active: V-CPU Count of the instances answering right now.
+        A down instance whose thread count was never learned adds nothing to configured.</div>
     </div>
   </details></h1>
 
@@ -2260,8 +2285,9 @@ async function refreshMetrics() {
   const line = (label, value) => `<div class="cpu-line"><span>${label}</span><span>${value}</span></div>`;
   const others = d.nodes.map(n => ({...n, cpu_count: n.series.cpu_count.at(-1)}));
   const fleet = others.concat(d.k8s);
+  const down = fleet.filter(r => !r.alive).length;
   $('cpu-total').innerHTML = `<span>Total Dragonfly vCPU Usage:<b>${sum(fleet.map(r => r.threads))}</b>configured
-    <span class="muted">(${sum(active(fleet).map(r => r.cpu_count))} active)</span></span>`;
+    <span class="muted">(${sum(active(fleet).map(r => r.cpu_count))} active${down ? ` · <span style="color:#d29922">${down} down</span>` : ''})</span></span>`;
   $('cpu-k8s').hidden = !d.k8s.length;
   $('cpu-k8s-sum').innerHTML = `<span>K8s Fleet${usage(d.k8s)}${across(d.k8s, 'pod')}</span>`;
   $('cpu-k8s-body').innerHTML = Object.entries(Object.groupBy(d.k8s, r => r.instance))
@@ -2275,7 +2301,7 @@ async function refreshMetrics() {
   const cards = list => `<div class="metric-cards">${list.join('')}</div>`;
   const podGroups = Object.entries(Object.groupBy(d.pods, p => p.instance)).map(([name, pods]) =>
     `<div class="fleet-instance">${escHtml(name)}</div>` + cards(pods.map(p =>
-      metricCard(d.metrics, p, podHead(p.name, p.role, p), 'Open all metrics for this pod in a new tab'))));
+      metricCard(d.metrics, p, podHead(p.name, p.role, p), 'Open all metrics for this pod in a new tab', podError(p, p.alive)))));
   const nodeCards = d.nodes.map(n => metricCard(d.metrics, n,
     `${escHtml(n.host)}:${n.port}${n.alive ? '' : ' <span class="badge">down or unreachable</span>'}`,
     'Open all metrics for this node in a new tab'));
@@ -2584,7 +2610,7 @@ function podCard(p) {
   return metricCard(metricDefs, p.metrics,
     `${podHead(p.name, p.role, p)}<a href="${detail}" target="_blank" onclick="event.stopPropagation()">Details ↗</a>`,
     'Open all metrics for this pod in a new tab',
-    `<div class="pod-sub">${p.ready ? 'ready' : 'not ready'} · ${escHtml(p.ip || 'no IP')} · ${escHtml(p.node || 'unscheduled')}</div>`);
+    podError(p, p.metrics.alive) + `<div class="pod-sub">${p.ready ? 'ready' : 'not ready'} · ${escHtml(p.ip || 'no IP')} · ${escHtml(p.node || 'unscheduled')}</div>`);
 }
 
 function instanceRow(scope, i) {
