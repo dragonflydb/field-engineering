@@ -1077,7 +1077,11 @@ diagnosing = set()  # node keys with a diagnosis in flight
 
 def run_diagnoser(key, n, diagnose):
     try:
-        down_reasons[key] = diagnose(n)._replace(at=time.time())
+        d = diagnose(n)
+        error = probe_errors.get(key)
+        if d.state == "running_unreachable" and error:  # e.g. NOAUTH, not a closed port
+            d = d._replace(summary=d.summary.replace(" but its port does not answer", f", but INFO failed: {error}"))
+        down_reasons[key] = d._replace(at=time.time())
     except Exception as e:
         print(f"diagnosing {key} failed: {e}", file=sys.stderr)
     finally:
