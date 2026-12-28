@@ -2678,6 +2678,9 @@ K8S_HTML = """<!DOCTYPE html>
   .metric-cards { margin-top: 0; }
   .metric-card-head a { margin-left: auto; color: #58a6ff; font-family: system-ui, sans-serif; font-size: 12px; text-decoration: none; }
   .pod-sub { color: #8b949e; font-size: 11px; font-family: monospace; margin: -4px 0 8px; }
+  .ha-list { display: grid; grid-template-columns: max-content max-content 1fr; gap: 4px 10px; margin-bottom: 12px; font-size: 12px; }
+  .ha-list .detail { color: #8b949e; font-family: monospace; }
+  .ha-pass { color: #3fb950; } .ha-warn { color: #d29922; } .ha-unknown { color: #8b949e; }
   .c-out { margin-top: 8px; background: #010409; border: 1px solid #30363d; border-radius: 6px; padding: 12px;
            font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 360px; overflow-y: auto; }
   .btn:disabled { opacity: .5; cursor: not-allowed; }
@@ -2791,6 +2794,19 @@ function podCard(p) {
     podError(p, p.metrics.alive) + `<div class="pod-sub">${p.ready ? 'ready' : 'not ready'} · ${escHtml(p.ip || 'no IP')} · ${escHtml(p.node || 'unscheduled')}</div>`);
 }
 
+const HA_MARK = { pass: '✓', warn: '!', unknown: '?' };
+
+function haBadge(ha) {
+  const known = ha.filter(c => c.status !== 'unknown'), warn = ha.some(c => c.status === 'warn');
+  const tip = 'HA checks passed, of those that could be read. Open the instance for details.';
+  return `<span class="badge ${warn ? 'warn' : 'ready'}" title="${tip}">HA ${known.filter(c => c.status === 'pass').length}/${known.length}</span>`;
+}
+
+function haList(ha) {
+  return `<div class="ha-list">${ha.map(c => `<span class="ha-${c.status}">${HA_MARK[c.status]}</span>
+    <span>${escHtml(c.label)}</span><span class="detail">${escHtml(c.detail)}</span>`).join('')}</div>`;
+}
+
 function instanceRow(scope, i) {
   const key = [scope.context, scope.namespace, i.namespace, i.name].join('/');
   const open = key === openKey;
@@ -2805,8 +2821,9 @@ function instanceRow(scope, i) {
       <span class="badge">${escHtml(i.namespace)}</span>
       <span class="badge ${PHASE_BADGE[i.phase] || ''}">${escHtml(i.phase || 'no status')}</span>
       <span class="badge">${i.ready}/${i.replicas ?? '?'} pods ready · 1 master + ${replicas} replica${replicas === 1 ? '' : 's'}</span>
+      ${haBadge(i.ha)}
       <span class="sub" style="flex-basis:100%">${escHtml(tag)} · ${escHtml(i.service)}</span>
-    </div>${open ? `<div class="node-drawer">${pods}<div class="i-slot"></div></div>` : ''}`;
+    </div>${open ? `<div class="node-drawer">${haList(i.ha)}${pods}<div class="i-slot"></div></div>` : ''}`;
 }
 
 function scopeSection(scope) {

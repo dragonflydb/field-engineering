@@ -7,6 +7,7 @@ import re
 import subprocess
 import threading
 import time
+from typing import Callable, NamedTuple
 
 TIMEOUT = 10
 FORWARDING = re.compile(r"Forwarding from 127\.0\.0\.1:(\d+)")
@@ -53,19 +54,178 @@ def cpus(q):
     return int(q[:-1]) / 1000 if q.endswith("m") else float(q)
 
 
+class Facts(NamedTuple):
+    """HA check inputs; a failed read holds its error."""
+    df: dict
+    pods: list  # pod objects of this instance
+    nodes: dict  # node name -> {"labels", "ready"}
+    pdbs: list
+    operator_replicas: int | None  # None when no operator Deployment is found
+
+
+class Check(NamedTuple):
+    id: str
+    label: str
+    test: Callable  # Facts -> (status, detail)
+    fix: None = None
+
+
+HOSTNAME, ZONE = "kubernetes.io/hostname", "topology.kubernetes.io/zone"
+
+
+def got(value):
+    if isinstance(value, RuntimeError):
+        raise value
+    return value
+
+
+def spreads(spec, key):
+    """True when anti-affinity or spread constraints use this key."""
+    anti = (spec.get("affinity") or {}).get("podAntiAffinity") or {}
+    terms = anti.get("requiredDuringSchedulingIgnoredDuringExecution") or []
+    terms += [t.get("podAffinityTerm") or {} for t in anti.get("preferredDuringSchedulingIgnoredDuringExecution") or []]
+    terms += spec.get("topologySpreadConstraints") or []
+    return any(t.get("topologyKey") == key for t in terms)
+
+
+def check_replicas(f):
+    n = f.df["spec"].get("replicas") or 1
+    return ("pass", f"Replicas: {n}") if n >= 3 else ("warn", f"Replicas: {n}, needs 3 or more")
+
+
+def check_distinct_nodes(f):
+    by_node = {}
+    for p in f.pods:
+        if p["spec"].get("nodeName"):
+            by_node.setdefault(p["spec"]["nodeName"], []).append(p["metadata"]["name"])
+    shared = [f"{', '.join(sorted(pods))} share node {node}" for node, pods in sorted(by_node.items()) if len(pods) > 1]
+    if shared:
+        return "warn", "; ".join(shared)
+    if not by_node:
+        return "unknown", "No pods scheduled"
+    nodes = got(f.nodes)
+    down = [f"{', '.join(pods)} on NotReady node {node}" for node, pods in sorted(by_node.items())
+            if not nodes.get(node, {}).get("ready")]
+    if down:
+        return "warn", "; ".join(down)
+    return "pass", f"Pods on {len(by_node)} Ready nodes"
+
+
+def check_anti_affinity(f):
+    if spreads(f.df["spec"], HOSTNAME):
+        return "pass", f"Spread on {HOSTNAME}"
+    return "warn", f"No anti-affinity on {HOSTNAME}; the scheduler may put pods on one node"
+
+
+def check_zone_spread(f):
+    if not any(ZONE in n["labels"] for n in got(f.nodes).values()):
+        return "unknown", f"No node has a {ZONE} label"
+    if spreads(f.df["spec"], ZONE):
+        return "pass", f"Spread on {ZONE}"
+    return "warn", f"No spread on {ZONE}; one zone outage can take every pod"
+
+
+def check_readiness_gate(f):
+    if f.df["spec"].get("enableReplicationReadinessGate"):
+        return "pass", "Replicas are Ready only after replication syncs"
+    return "warn", "enableReplicationReadinessGate is off; a rollout can restart the master before replicas sync"
+
+
+def check_pdb(f):
+    labels = f.pods[0]["metadata"]["labels"] if f.pods else {"app": f.df["metadata"]["name"]}
+    for pdb in got(f.pdbs):
+        want = (pdb["spec"].get("selector") or {}).get("matchLabels") or {}
+        if want and want.items() <= labels.items():
+            limit = {k: v for k, v in pdb["spec"].items() if k in ("minAvailable", "maxUnavailable")}
+            return "pass", f"PodDisruptionBudget {pdb['metadata']['name']}: " + ", ".join(f"{k} {v}" for k, v in limit.items())
+    return "warn", "No PodDisruptionBudget selects these pods; a node drain can evict them all"
+
+
+def check_snapshots(f):
+    snap = f.df["spec"].get("snapshot") or {}
+    durable = snap.get("persistentVolumeClaimSpec") or snap.get("existingPersistentVolumeClaimName") or snap.get("dir")
+    if snap.get("cron") and durable:
+        return "pass", f"Snapshots on cron {snap['cron']}"
+    if not snap.get("cron"):
+        return "warn", "No snapshot schedule; losing every pod loses all data"
+    return "warn", "Snapshot schedule has no volume or dir to keep snapshots"
+
+
+def check_pull_policy(f):
+    policy = f.df["spec"].get("imagePullPolicy")
+    if policy == "Always":
+        return "warn", "imagePullPolicy Always; a registry outage turns a pod restart into an outage"
+    return "pass", f"imagePullPolicy {policy or 'default'}"
+
+
+def check_operator(f):
+    n = got(f.operator_replicas)
+    if n is None:
+        return "unknown", "No dragonfly-operator Deployment found"
+    return ("pass", f"Operator replicas: {n}") if n >= 2 else ("warn", f"Operator replicas: {n}, needs 2 or more")
+
+
+HA_CHECKS = (
+    Check("replicas", "Replicas", check_replicas),
+    Check("distinct_nodes", "Pods on distinct nodes", check_distinct_nodes),
+    Check("anti_affinity", "Hostname anti-affinity", check_anti_affinity),
+    Check("zone_spread", "Zone spread", check_zone_spread),
+    Check("readiness_gate", "Replication readiness gate", check_readiness_gate),
+    Check("pdb", "PodDisruptionBudget", check_pdb),
+    Check("snapshots", "Durable snapshots", check_snapshots),
+    Check("pull_policy", "Image pull policy", check_pull_policy),
+    Check("operator", "Operator replicas", check_operator),
+)
+
+
+def ha_report(facts):
+    report = []
+    for c in HA_CHECKS:
+        try:
+            status, detail = c.test(facts)
+        except RuntimeError as e:
+            status, detail = "unknown", str(e)
+        report.append({"id": c.id, "label": c.label, "status": status, "detail": detail})
+    return report
+
+
+def attempt(read):
+    try:
+        return read()
+    except RuntimeError as e:
+        return e
+
+
+def read_nodes(context):
+    items = json.loads(kubectl("--context", context, "get", "nodes", "-o", "json"))["items"]
+    return {n["metadata"]["name"]: {"labels": n["metadata"].get("labels") or {}, "ready": pod_ready(n)} for n in items}
+
+
+def read_operator_replicas(context):
+    rows = kubectl("--context", context, "get", "deployments", "-A", "--no-headers",
+                   "-o", "custom-columns=NAME:.metadata.name,REPLICAS:.spec.replicas").split("\n")
+    return next((int(r.split()[1]) for r in rows if r.startswith("dragonfly-operator")), None)
+
+
+def member(p):
+    meta = p["metadata"]
+    return {"name": meta["name"], "uid": meta["uid"], "role": meta["labels"].get("role"), "ready": pod_ready(p),
+            "ip": p["status"].get("podIP"), "node": p["spec"].get("nodeName")}
+
+
 def instances(scope):
     dragonflies = get(scope, "dragonflies")
-    pods = {}  # (namespace, dragonfly name) -> [pod]
+    pods = {}  # (namespace, dragonfly name) -> [pod object]
     for p in get(scope, "pods", "-l", "app.kubernetes.io/name=dragonfly"):
-        meta = p["metadata"]
-        pods.setdefault((meta["namespace"], meta["labels"].get("app")), []).append({
-            "name": meta["name"], "uid": meta["uid"], "role": meta["labels"].get("role"), "ready": pod_ready(p),
-            "ip": p["status"].get("podIP"), "node": p["spec"].get("nodeName"),
-        })
+        pods.setdefault((p["metadata"]["namespace"], p["metadata"]["labels"].get("app")), []).append(p)
+    nodes = attempt(lambda: read_nodes(scope["context"]))
+    pdbs = attempt(lambda: get(scope, "poddisruptionbudgets"))
+    operator = attempt(lambda: read_operator_replicas(scope["context"]))
     result = []
     for df in dragonflies:
         ns, name, spec = df["metadata"]["namespace"], df["metadata"]["name"], df["spec"]
-        members = sorted(pods.get((ns, name), []), key=lambda p: p["name"])
+        members = sorted(map(member, pods.get((ns, name), [])), key=lambda p: p["name"])
+        ns_pdbs = pdbs if isinstance(pdbs, RuntimeError) else [b for b in pdbs if b["metadata"]["namespace"] == ns]
         service = (spec.get("serviceSpec") or {}).get("name") or name
         limit = ((spec.get("resources") or {}).get("limits") or {}).get("cpu")
         result.append({
@@ -75,6 +235,7 @@ def instances(scope):
             "master": next((p["name"] for p in members if p["role"] == "master"), None), "pods": members,
             "auth": (spec.get("authentication") or {}).get("passwordFromSecret"),
             "cpu_limit": limit and cpus(limit), "tiered_gb": tiered_gb(spec),
+            "ha": ha_report(Facts(df, pods.get((ns, name), []), nodes, ns_pdbs, operator)),
         })
     return sorted(result, key=lambda i: (i["namespace"], i["name"]))
 

@@ -115,13 +115,24 @@ The "Manage Kubernetes →" link in the page header opens a separate page that l
 
 Each instance shows its namespace, phase, ready pods out of `spec.replicas` (one master plus replicas), image, and the client Service address. Click an instance to see its pods with their role, readiness, IP and Kubernetes node. If a context cannot be read, its section shows the error and the other contexts still load.
 
+Each instance also shows an "HA n/m" badge: n of the m checks below pass, green when none warns and amber when any does. The instance's drawer lists every check with ✓ (pass), ! (warn) or ? (unknown) and what it found. A check is unknown when the app cannot read what it needs, for example when the context may not list PodDisruptionBudgets, and an unknown check does not count in m. The checks cover the baseline of the Dragonfly HA field guide, not data loss during an unplanned failover:
+- **Replicas**: 3 or more pods.
+- **Pods on distinct nodes**: no two pods share a node, and none runs on a NotReady node.
+- **Hostname anti-affinity**: `spec.affinity` or `spec.topologySpreadConstraints` spreads pods on `kubernetes.io/hostname`.
+- **Zone spread**: the same on `topology.kubernetes.io/zone`. Unknown when no node has a zone label.
+- **Replication readiness gate**: `spec.enableReplicationReadinessGate` is on, so a rollout waits for replicas to sync before it restarts the master.
+- **PodDisruptionBudget**: a PodDisruptionBudget selects the pods. The operator creates one with `maxUnavailable: 1` by default.
+- **Durable snapshots**: `spec.snapshot.cron` is set, with a snapshot volume or `dir`.
+- **Image pull policy**: not `Always`, because then a registry outage turns a pod restart into an outage.
+- **Operator replicas**: the `dragonfly-operator` Deployment runs 2 or more replicas.
+
 Each pod also shows live metrics, the same set as a node's card on the main page, with sparklines and the same warning thresholds. "SSD used" is the share of the pod's SSD volume in use, and shows "–" for an instance without one. Click a pod's card, or its "Details ↗" link, to open the same detail page as a node in the node list, in a new tab. The app reaches each pod with `kubectl port-forward` to the Dragonfly admin port 9999, which the operator runs without TLS. The forward goes through the cluster's API server, so the context's connection badge applies to it too. If a forward drops or the pod is recreated, the app restarts the forward and keeps the pod's 5-minute history. The pod shows an amber "reconnecting" badge until the forward is back. A pod that is down or not forwarded shows why in one red line under its name, prefixed by the source: "port-forward:" for kubectl's error, "Secret <name>:" when the password Secret can't be read, or "INFO:" when the pod doesn't answer. Hover the line for the full text. If the instance sets `spec.authentication.passwordFromSecret`, the app reads the password from that Secret and keeps it in memory only. It never writes it to disk or to the log.
 
 The top right of the main page shows "Total Dragonfly vCPU Usage: N Configured · M Active · D Down": N is the vCPU configured over all nodes and watched pods, M the vCPU of the instances answering now, and D the configured vCPU of the instances not answering, so N = M + D. When instances are down, an amber "(K instances down)" follows. A down instance whose thread count was never learned adds nothing to N or D, so the note adds "vCPU unknown", and the drawer shows it as "– configured". Click it to open a drawer with two categories. "K8s Fleet" lists each Dragonfly instance as context / namespace/name with its active and configured vCPU and its pods; it is hidden when no pods are watched. "Other Fleet" lists each node as host:port with its runtime, its active vCPU (or "down") and its configured threads. A pod with a CPU limit counts that limit rounded up to a whole V-CPU, so `1.5` counts 2. A pod without a limit counts the thread count it last reported.
 
 The page needs:
 - `kubectl` on the `PATH` of the machine running this app
-- a context in your kubeconfig that can read `dragonflies`, `pods` and `secrets`, can create `dragonflies` and `secrets` to use "＋ Create instance", can patch `dragonflies` to use "Edit", and can delete `dragonflies`, `secrets` and `persistentvolumeclaims` to use "Delete"
+- a context in your kubeconfig that can read `dragonflies`, `pods` and `secrets`, and list `nodes`, `poddisruptionbudgets` and `deployments` (all namespaces) for the HA checks, can create `dragonflies` and `secrets` to use "＋ Create instance", can patch `dragonflies` to use "Edit", and can delete `dragonflies`, `secrets` and `persistentvolumeclaims` to use "Delete"
 - the dragonfly-operator installed in that cluster
 
 "＋ Create instance" creates a new `Dragonfly` resource for the operator to run. Its fields:
