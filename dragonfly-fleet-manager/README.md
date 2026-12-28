@@ -4,7 +4,7 @@
 
 # Dragonfly Fleet Manager
 
-Dragonfly Fleet Manager is a web UI for managing a fleet of Dragonfly instances, whether standalone or part of a cluster. On Linux it can start native processes; on other platforms it can run containers with podman (assuming podman is installed). It can also install Dragonfly on remote VMs over ssh.
+Dragonfly Fleet Manager is a web UI for managing a fleet of Dragonfly instances, whether standalone or part of a cluster. On Linux it can start native processes; on any platform it can run containers with podman or Docker (assuming the engine is installed). It can also install Dragonfly on remote VMs over ssh.
 
 # Python Environment Setup
 This project uses [uv](https://docs.astral.sh/uv/). Install it once:
@@ -35,15 +35,19 @@ uv run app.py --bottle_listen_port 8011
 
 ## cluster mode
 
-"＋ Add node" opens one form whose "Where" choice (local process, podman container, remote VM over ssh, existing node, or discover on VM) decides which fields it shows. For a local process, podman container or remote VM it has a "Cluster mode" checkbox, unchecked by default. Unchecked, the instance runs standalone and accepts reads and writes as soon as it starts. Checked, it starts with `--cluster_mode=yes` and rejects key commands (`ERR Cluster is not yet configured`) until it receives a cluster config: use "Init Cluster" on the first node, then "Attach Node" and "Move Slots" to add more. These actions live in the "Cluster" section, which appears only while a reachable node runs with cluster mode on (`--cluster_mode=yes` or `emulated`), and they pick nodes from that list. Connect to a cluster with `redis-cli -c` so it follows `MOVED` redirects. Remote VM nodes remember their mode, so "Start" brings them back up the same way.
+"＋ Add node" opens one form whose "Where" choice (local process, container, remote VM over ssh, existing node, or discover on VM) decides which fields it shows. For a local process, container or remote VM it has a "Cluster mode" checkbox, unchecked by default. Unchecked, the instance runs standalone and accepts reads and writes as soon as it starts. Checked, it starts with `--cluster_mode=yes` and rejects key commands (`ERR Cluster is not yet configured`) until it receives a cluster config: use "Init Cluster" on the first node, then "Attach Node" and "Move Slots" to add more. These actions live in the "Cluster" section, which appears only while a reachable node runs with cluster mode on (`--cluster_mode=yes` or `emulated`), and they pick nodes from that list. Connect to a cluster with `redis-cli -c` so it follows `MOVED` redirects. Remote VM nodes remember their mode, so "Start" brings them back up the same way.
 
 The "Cluster" section's table shows the result of `CLUSTER SHARDS` from the first node in the node list that answers it, and names that node. Only nodes started with `--cluster_mode=yes` or `--cluster_mode=emulated` answer, so the section is hidden until one of them is reachable. An emulated node reports itself as a one-shard cluster made of itself and its replication upstream, so the table can show a replication pair that is not a cluster.
 
-## podman containers
+## containers
 
-"Connection" is the name of a podman connection, as listed by `podman system connection list`. Leave it blank to use podman's default connection, which on a Mac is the local podman machine.
+"＋ Add node" with "Where" set to container runs Dragonfly in a container. "Engine" picks the program that runs it: podman (the default) or docker.
 
-"＋ Add node" with "Where" set to podman container sets the number of Dragonfly threads with its "Threads" field (`--proactor_threads`, default 2). Each thread needs 256MB of "MaxMem", so 1GB allows at most 4 threads; the app refuses a combination that Dragonfly would not start with.
+"Connection" says where the engine runs the container. For podman it is the name of a podman connection, as listed by `podman system connection list`. For docker it is the name of a docker context, as listed by `docker context ls`. Leave it blank to use the engine's default, which on a Mac is the local podman machine or Docker Desktop.
+
+The container publishes its port with `-p <port>:<port>`. Rootful Docker on Linux publishes such ports on all network interfaces and bypasses host firewall rules such as ufw, so set a password on a container that other machines can reach.
+
+The container form sets the number of Dragonfly threads with its "Threads" field (`--proactor_threads`, default 2). Each thread needs 256MB of "MaxMem", so 1GB allows at most 4 threads; the app refuses a combination that Dragonfly would not start with.
 
 ## passwords
 
@@ -116,7 +120,7 @@ The page needs:
 - **Instances**: the total number of pods, one master plus replicas (default 2).
 - **Version**: a Dragonfly release such as `v1.2.3`. Blank uses the operator's default image.
 - **CPUs** and **Memory (GB)**: the request and limit for each pod. Blank means no limit. Dragonfly runs one thread per CPU and each thread needs 256MB of its maxmemory, which is 80% of the memory limit. So Memory requires CPUs, and 1 GB allows at most 3 CPUs.
-- **SSD (GB)**: a tiered storage volume for each pod, set as `spec.tiering`. Dragonfly offloads large string values to it when memory fills. It needs Memory and can be at most 8 times Memory, the same rule as SSD on a podman or ssh node. The operator mounts the volume at `/dragonfly/tiering` and adds `--tiered_prefix`. The app also sets `spec.args` to `--tiered_max_file_size=<n>G`. Without that flag, Dragonfly sizes its tiering file from the free space of the node's whole disk rather than the volume (95 GiB on a 4 GB volume in testing), so it could fill the node's disk. The volume size cannot be changed after creation.
+- **SSD (GB)**: a tiered storage volume for each pod, set as `spec.tiering`. Dragonfly offloads large string values to it when memory fills. It needs Memory and can be at most 8 times Memory, the same rule as SSD on a container or ssh node. The operator mounts the volume at `/dragonfly/tiering` and adds `--tiered_prefix`. The app also sets `spec.args` to `--tiered_max_file_size=<n>G`. Without that flag, Dragonfly sizes its tiering file from the free space of the node's whole disk rather than the volume (95 GiB on a 4 GB volume in testing), so it could fill the node's disk. The volume size cannot be changed after creation.
 - **Password**: stored as the Secret `<name>-password` and referenced from `spec.authentication.passwordFromSecret`.
 - **Snapshot schedule** (cron) and **Snapshot volume (GB)**: a volume gives each pod a PersistentVolumeClaim for snapshots, so they survive pod restarts. A schedule needs a volume, because the operator refuses a schedule with nowhere to write.
 - **Advanced**: "Pod start" (`OrderedReady` or `Parallel`, which cannot be changed after creation), "Service type", and "Image pull policy". `IfNotPresent` uses images already on the nodes.

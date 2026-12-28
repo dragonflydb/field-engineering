@@ -32,12 +32,13 @@ app = Bottle()
 # Nodes in nodes.json are keyed by (host, port) and carry a runtime:
 #   external: registered by hand or discovered (unit), not started by this UI
 #   local:    a dragonfly process started by this UI (tracked in `processes`)
-#   podman:   a container, identified by container_name/podman_connection (blank = podman's default connection)
+#   container: a podman or docker container, identified by engine/connection/container_name
+#             (blank connection = the engine's default connection or context)
 #   ssh:      a systemd service on a remote VM, see remote.py (ssh_target, ssh_key, version, flags, cluster_mode,
 #             ssd_path)
 # Any node may carry threads, its proactor thread count: given at start or learned from INFO, and kept
 # so the fleet total still counts it while it is down (ssh nodes fall back to --proactor_threads in flags).
-# Podman and ssh nodes may carry tiered_gb (tiered-storage SSD).
+# Container and ssh nodes may carry tiered_gb (tiered-storage SSD).
 # Any node may carry a password (sent as AUTH, and as masterauth to its replicas) and, when started by
 # this UI, cascading (lets other nodes replicate from it while it is itself a replica).
 processes = {}  # (host, port) -> {proc, pid}
@@ -68,7 +69,9 @@ def load_nodes():
         return []
     for n in loaded:
         legacy_local = n.pop("local", False)
-        n.setdefault("runtime", "podman" if n.get("container_name") else "local" if legacy_local else "external")
+        n.setdefault("runtime", "container" if n.get("container_name") else "local" if legacy_local else "external")
+        if n["runtime"] in ("podman", "container") and "engine" not in n:  # pre-docker nodes were podman
+            n.update(runtime="container", engine="podman", connection=n.pop("podman_connection", "") or "")
         if n["runtime"] == "ssh":
             n.setdefault("cluster_mode", True)  # installs used to always start in cluster mode
     return loaded
@@ -123,15 +126,16 @@ def run_cluster_mgr(*args):
 
 
 DRAGONFLY_IMAGE = "docker.dragonflydb.io/dragonflydb/dragonfly"
+ENGINES = {"podman": "--connection", "docker": "--context"}  # binary -> flag selecting its connection
 
 
-def podman(connection, *args):
-    return ["podman", *(["--connection", connection] if connection else []), *args]
+def container_cmd(engine, connection, *args):
+    return [engine, *([ENGINES[engine], connection] if connection else []), *args]
 
 
-def podman_free_gb(connection):
+def container_free_gb(engine, connection):
     # a container's / shares the disk with volumes
-    out = subprocess.run(podman(connection, "run", "--rm", "--entrypoint", "df", DRAGONFLY_IMAGE, "-Pk", "/"),
+    out = subprocess.run(container_cmd(engine, connection, "run", "--rm", "--entrypoint", "df", DRAGONFLY_IMAGE, "-Pk", "/"),
                          capture_output=True, text=True, timeout=60, check=True).stdout
     return int(out.split()[-3]) / 2**20
 
@@ -471,12 +475,12 @@ def prune_snapshots(n, keep):
     args = ["sh", "-s", "--", directory, str(keep)]
     if n["runtime"] == "local":
         cmd = args
-    elif n["runtime"] == "podman":
-        cmd = podman(n.get("podman_connection"), "exec", "-i", n["container_name"], *args)
+    elif n["runtime"] == "container":
+        cmd = container_cmd(n["engine"], n.get("connection"), "exec", "-i", n["container_name"], *args)
     elif n["runtime"] == "ssh":
         cmd = remote.script_command(n, directory, keep)
     else:
-        raise ValueError("pruning needs a local, podman or ssh node")
+        raise ValueError("pruning needs a local, container or ssh node")
     r = subprocess.run(cmd, input=remote.PRUNE_SNAPSHOTS, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
@@ -587,7 +591,8 @@ def api_get_nodes():
             "managed": proc is not None,
             "pid": proc["pid"] if proc else None,
             "container_name": n.get("container_name"),
-            "podman_connection": n.get("podman_connection"),
+            "engine": n.get("engine"),
+            "connection": n.get("connection"),
             "ssh_target": n.get("ssh_target"),
             "version": n.get("version"),
             "unit": n.get("unit"),
@@ -749,10 +754,13 @@ def api_start_node():
         return json.dumps({"ok": False, "error": str(e)})
 
 
-@app.route("/api/nodes/start-podman", method="POST")
-def api_start_podman():
+@app.route("/api/nodes/start-container", method="POST")
+def api_start_container():
     response.content_type = "application/json"
     data = request.json or {}
+    engine = data.get("engine", "podman")
+    if engine not in ENGINES:
+        return json.dumps({"ok": False, "error": f"engine must be one of {', '.join(ENGINES)}"})
     connection = data.get("connection", "").strip()
     name = data.get("name", "").strip()
     port = int(data.get("port", 6379))
@@ -774,7 +782,7 @@ def api_start_podman():
                                                  f"allow 256MB per thread, i.e. at most {maxmemory_gb * 4} threads"})
 
     cmd = [
-        *podman(connection, "run", "-d", "--name", name),
+        *container_cmd(engine, connection, "run", "-d", "--name", name),
         # tiering needs io_uring, blocked by seccomp and SELinux
         *(["-v", "/data", "--security-opt", "label=disable", "--security-opt", "seccomp=unconfined"]
           if settings["tiered_gb"] else []),
@@ -793,24 +801,24 @@ def api_start_podman():
 
     try:
         if settings["tiered_gb"]:
-            free_gb = podman_free_gb(connection)
+            free_gb = container_free_gb(engine, connection)
             if free_gb < settings["tiered_gb"]:
-                return json.dumps({"ok": False, "error": f"only {free_gb:.0f}GB free in podman storage "
+                return json.dumps({"ok": False, "error": f"only {free_gb:.0f}GB free in {engine} storage "
                                                          f"for {settings['tiered_gb']}GB of SSD"})
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
             return json.dumps({"ok": False, "error": result.stderr.strip(), "cmd": printable(cmd)})
         container_id = result.stdout.strip()
-        entry = {"host": host, "port": port, "runtime": "podman", "threads": threads,
-                 "container_name": name, "podman_connection": connection, **{k: v for k, v in settings.items() if v}}
+        entry = {"host": host, "port": port, "runtime": "container", "engine": engine, "threads": threads,
+                 "container_name": name, "connection": connection, **{k: v for k, v in settings.items() if v}}
         if not find_node((host, port)):
             nodes.append(entry)
             save_nodes(nodes)
         return json.dumps({"ok": True, "container_id": container_id[:12], "cmd": printable(cmd)})
     except FileNotFoundError:
-        return json.dumps({"ok": False, "error": "podman not found in $PATH"})
+        return json.dumps({"ok": False, "error": f"{engine} not found in $PATH"})
     except subprocess.TimeoutExpired:
-        return json.dumps({"ok": False, "error": "podman run timed out after 60s"})
+        return json.dumps({"ok": False, "error": f"{engine} run timed out after 60s"})
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
 
@@ -919,14 +927,14 @@ def stop_local(n):
     return {"ok": True}
 
 
-def stop_podman(n):
+def stop_container(n):
     out_lines = []
     for action in (["stop"], ["rm", "-v"]):
         r = subprocess.run(
-            podman(n.get("podman_connection"), *action, n["container_name"]),
+            container_cmd(n["engine"], n.get("connection"), *action, n["container_name"]),
             capture_output=True, text=True, timeout=30,
         )
-        out_lines.append(f"podman {' '.join(action)}: {(r.stdout or r.stderr).strip()}")
+        out_lines.append(f"{n['engine']} {' '.join(action)}: {(r.stdout or r.stderr).strip()}")
     nodes.remove(n)
     save_nodes(nodes)
     return {"ok": True, "output": "\n".join(out_lines)}
@@ -942,7 +950,7 @@ def stop_ssh(n):
     return {"ok": True}
 
 
-STOPPERS = {"local": stop_local, "podman": stop_podman, "ssh": stop_ssh}
+STOPPERS = {"local": stop_local, "container": stop_container, "ssh": stop_ssh}
 
 
 @app.route("/api/nodes/stop", method="POST")
@@ -1923,7 +1931,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="form-row">
           <div class="field" style="flex:1"><label>Where</label><select id="n-where">
             <option value="local">Local process</option>
-            <option value="podman">Podman container</option>
+            <option value="container">Container (podman or docker)</option>
             <option value="ssh">Remote VM (ssh)</option>
             <option value="existing">Existing node</option>
             <option value="discover">Discover on VM</option>
@@ -1933,21 +1941,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="field fw" data-only="ssh"><label>SSH target (user@host or alias)</label><input id="n-target" placeholder="e.g. ubuntu@10.0.0.5"></div>
           <div class="field fw" data-only="ssh"><label>Cluster address</label><input id="n-addr" placeholder="default: ssh host"></div>
           <div class="field fw" data-only="ssh"><label>SSH private key (path on this machine)</label><input id="n-key" placeholder="default: ssh config/agent, e.g. ~/.ssh/aws_key.pem"></div>
-          <div class="field fw" data-only="podman"><label>Connection</label><input id="n-conn" placeholder="default connection"></div>
-          <div class="field fw" data-only="podman"><label>Container name</label><input id="n-name" placeholder="e.g. df-6379"></div>
-          <div class="field fw" data-only="podman existing"><label>Host</label><input id="n-host" value="localhost" title="Host (for redis): the address clients connect to"></div>
+          <div class="field" data-only="container"><label>Engine</label><select id="n-engine"><option value="podman">podman</option><option value="docker">docker</option></select></div>
+          <div class="field fw" data-only="container"><label>Connection</label><input id="n-conn" placeholder="default connection or context" title="podman connection or docker context; blank uses the engine's default"></div>
+          <div class="field fw" data-only="container"><label>Container name</label><input id="n-name" placeholder="e.g. df-6379"></div>
+          <div class="field fw" data-only="container existing"><label>Host</label><input id="n-host" value="localhost" title="Host (for redis): the address clients connect to"></div>
           <div class="field fw" data-only="discover"><label>Discover on VM</label><input id="n-discover-host" placeholder="host of an ssh node"></div>
-          <div class="field" data-only="local podman ssh existing"><label>Port</label><input id="n-port" value="6379" style="width:70px"></div>
+          <div class="field" data-only="local container ssh existing"><label>Port</label><input id="n-port" value="6379" style="width:70px"></div>
           <div class="field" data-only="ssh"><label>Version</label><input id="n-ver" placeholder="latest" style="width:80px"></div>
           <div class="field" data-only="local ssh"><label>MaxMemory</label><input id="n-mem" placeholder="e.g. 1G" style="width:80px"></div>
-          <div class="field" data-only="podman"><label>MaxMem (GB)</label><input id="n-mem-gb" value="1" style="width:70px"></div>
-          <div class="field" data-only="podman"><label>Threads</label><input id="n-threads" value="2" title="--proactor_threads; each thread needs 256MB of MaxMem" style="width:60px"></div>
-          <div class="field" data-only="podman ssh"><label>SSD (GB)</label><input id="n-ssd" placeholder="none" title="Tiered storage, at most 8x MaxMemory" style="width:70px"></div>
+          <div class="field" data-only="container"><label>MaxMem (GB)</label><input id="n-mem-gb" value="1" style="width:70px"></div>
+          <div class="field" data-only="container"><label>Threads</label><input id="n-threads" value="2" title="--proactor_threads; each thread needs 256MB of MaxMem" style="width:60px"></div>
+          <div class="field" data-only="container ssh"><label>SSD (GB)</label><input id="n-ssd" placeholder="none" title="Tiered storage, at most 8x MaxMemory" style="width:70px"></div>
           <div class="field" data-only="ssh" data-needs="n-ssd"><label>SSD path</label><input id="n-ssd-path" placeholder="/var/lib" title="Mount point of a dedicated SSD/NVMe; install refuses if not mounted" style="width:120px"></div>
-          <div class="field" data-only="local podman ssh existing"><label>Password</label><input id="n-pw" type="password" placeholder="none" style="width:110px"></div>
-          <label class="check" data-only="local podman ssh" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="n-cluster"> Cluster mode</label>
+          <div class="field" data-only="local container ssh existing"><label>Password</label><input id="n-pw" type="password" placeholder="none" style="width:110px"></div>
+          <label class="check" data-only="local container ssh" title="Start with --cluster_mode=yes; the node rejects key commands until a cluster config is pushed (Init Cluster / Attach Node)"><input type="checkbox" id="n-cluster"> Cluster mode</label>
         </div>
-        <details data-only="local podman ssh" style="margin-top:8px">
+        <details data-only="local container ssh" style="margin-top:8px">
           <summary>Persistence</summary>
           <div class="inner"><div class="form-row">
             <div class="field"><label>BGSAVE path</label><input id="n-bgpath" placeholder="default" title="Snapshot directory on the instance's host" style="width:120px"></div>
@@ -1955,7 +1964,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="field"><label>BGSAVE cron</label><input id="n-bgcron" list="cron-presets" placeholder="none" title="--snapshot_cron schedule, e.g. 0 * * * * for hourly" style="width:110px"></div>
           </div></div>
         </details>
-        <details data-only="local podman ssh">
+        <details data-only="local container ssh">
           <summary>Advanced</summary>
           <div class="inner"><div class="form-row">
             <label class="check" title="Adds --experimental_cascaded_partial_sync=true (experimental), so other nodes can replicate from this node while it is itself a replica"><input type="checkbox" id="n-cascade"> Cascading replication</label>
@@ -2059,9 +2068,9 @@ const ACTIONS = [
   { label: 'Prune', when: n => n.alive && n.runtime !== 'external', run: n => pruneNode(n.host, n.port, n.bgsave_keep), title: 'Delete all but the newest backups' },
   { label: 'Promote', when: n => n.alive && n.replication?.role === 'replica', run: n => promote(n.host, n.port), title: 'Stop replicating and become a master' },
   { label: 'Start', when: n => n.runtime === 'ssh' && !n.alive, run: n => startSsh(n.host, n.port) },
-  { label: 'Stop', danger: true, when: n => n.runtime === 'podman' || (n.runtime === 'ssh' && n.alive) || (n.managed && n.runtime !== 'ssh'), run: n => stopNode(n.host, n.port) },
+  { label: 'Stop', danger: true, when: n => n.runtime === 'container' || (n.runtime === 'ssh' && n.alive) || (n.managed && n.runtime !== 'ssh'), run: n => stopNode(n.host, n.port) },
   { label: 'Uninstall', danger: true, when: n => n.runtime === 'ssh', run: n => uninstallSsh(n.host, n.port), title: 'Stop the service and delete it and its data from the VM' },
-  { label: 'Forget', when: n => (n.runtime === 'ssh' && !n.alive) || (n.runtime !== 'ssh' && n.runtime !== 'podman' && !n.managed), run: n => forgetNode(n.host, n.port), title: 'Remove from this list; the node itself is not touched' },
+  { label: 'Forget', when: n => (n.runtime === 'ssh' && !n.alive) || (n.runtime !== 'ssh' && n.runtime !== 'container' && !n.managed), run: n => forgetNode(n.host, n.port), title: 'Remove from this list; the node itself is not touched' },
 ];
 
 let openKey = null;
@@ -2070,8 +2079,8 @@ let nodesByKey = {};
 function nodeRow(n) {
   const key = `${n.host}:${n.port}`;
   let badge = '';
-  if (n.runtime === 'podman') {
-    badge = ` <span class="badge container" title="podman: ${escHtml(n.podman_connection || 'default connection')}">${escHtml(n.container_name)}</span>`;
+  if (n.runtime === 'container') {
+    badge = ` <span class="badge container" title="${escHtml(n.engine)}: ${escHtml(n.connection || 'default connection')}">${escHtml(n.container_name)}</span>`;
   } else if (n.runtime === 'ssh') {
     badge = ` <span class="badge ssh" title="ssh: ${escHtml(n.ssh_target)}">${escHtml(n.version)}</span>`;
   } else if (n.managed) {
@@ -2315,7 +2324,7 @@ async function refreshMetrics() {
 
 const WHERE = {
   local:    { label: 'Start',    run: startNode },
-  podman:   { label: 'Run',      run: startPodman },
+  container: { label: 'Run',    run: startContainer },
   ssh:      { label: 'Install',  run: installRemote },
   existing: { label: 'Add',      run: addNode },
   discover: { label: 'Discover', run: discoverHost },
@@ -2423,16 +2432,16 @@ async function uninstallSsh(host, port) {
   await followJob(d.job);
 }
 
-async function startPodman() {
+async function startContainer() {
   const body = {
-    ...launchOpts(),
+    ...launchOpts(), engine: $('n-engine').value,
     connection: $('n-conn').value.trim(), name: $('n-name').value.trim(), host: $('n-host').value.trim(),
     maxmemory_gb: parseInt($('n-mem-gb').value) || 1, threads: parseInt($('n-threads').value) || 2,
     tiered_gb: $('n-ssd').value.trim(),
   };
-  const { connection, name, port } = body;
-  log(`Launching podman container "${name}" on ${connection ? `connection "${connection}"` : 'the default connection'} port ${port}…`);
-  const d = await api('POST', '/api/nodes/start-podman', body);
+  const { engine, connection, name, port } = body;
+  log(`Launching ${engine} container "${name}" on ${connection ? `connection "${connection}"` : 'the default connection'} port ${port}…`);
+  const d = await api('POST', '/api/nodes/start-container', body);
   if (d.ok) {
     log(`Container started (${d.container_id}): ${d.cmd}`, true);
     refreshNodes();
