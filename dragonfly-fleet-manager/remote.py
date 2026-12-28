@@ -207,3 +207,14 @@ def uninstall_command(node):
 
 def stop_command(node):
     return ssh_command(node, f"sudo -n systemctl stop dragonfly-{int(node['port'])}")
+
+
+DIAGNOSE_PROPERTIES = "LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainExitTimestamp"
+
+
+def diagnose_command(node):
+    """Prints systemd state, a --- line, then the journal tail."""
+    service = f"dragonfly-{int(node['port'])}"
+    # TZ=UTC for parseable timestamps; journal errors join the output
+    return ssh_command(node, f"TZ=UTC systemctl show {service} -p {DIAGNOSE_PROPERTIES}; echo ---; "
+                             f"sudo -n journalctl -u {service} -n 20 --no-pager 2>&1; true")

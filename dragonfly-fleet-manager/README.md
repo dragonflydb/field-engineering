@@ -71,6 +71,16 @@ Every 5 seconds the app reads `INFO` from each node and keeps the last 5 minutes
 
 Click a node's metrics card to open a new tab with a broader set of metrics for that node, modeled on the dragonfly-operator [Grafana dashboard](https://github.com/dragonflydb/dragonfly-operator/blob/main/monitoring/grafana-dashboard.json): uptime, role, commands/sec, memory used and max, network input and output, keys and expiring keys, new connections/sec, hits and misses/sec, expired keys/sec, and replication lag.
 
+## why a node is down
+
+When a node started by this app stops answering, the app asks its runtime why. It shows the answer as one red line under the node in the node list, in its drawer, on its metrics card, and on its detail page. The line names its source, for example "podman: OOM killed (exit 137) at 13:22". Hover the line for the last log lines or the raw error. The app checks when the node goes down and every 60 seconds after, without slowing the 5-second poll, and each check times out after 15 seconds. The line clears when the node answers again.
+
+- Local processes ("process:") show the exit code or the signal, for example "killed by SIGKILL", or that the process runs but its port does not answer.
+- Containers ("podman:" or "docker:") read `inspect`: crashed with its exit code, OOM killed, stopped, running but not answering, or "container <name> not found". Hover shows the last 20 log lines. An OOM kill shows only in `inspect`, not in the logs.
+- Remote VMs ("systemd:") read `systemctl show dragonfly-<port>` over one ssh call, for example "failed (signal KILL)". Hover shows the last 20 journal lines, read with `sudo -n journalctl`, so it uses the passwordless sudo that installs already need. If sudo refuses, the line still shows the systemd state and hover shows the sudo error. When ssh itself fails, the line reads "ssh: host unreachable" with ssh's error.
+
+Nodes added as existing or discovered nodes get no check and keep the INFO error.
+
 ## replication
 
 Click a node in the node list to open its drawer. The drawer shows the node's `INFO` summary, a link to its detail page, the actions that apply to it (BGSAVE, Prune, Promote, Start, Stop, Uninstall, Forget), and, for a running node, the replication controls:

@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Callable, Literal, NamedTuple
 
 import redis
@@ -51,6 +52,7 @@ pruned = {}  # (host, port) -> {file, time, output or error}
 # operator pod key -> forwarded addr, password and forward state
 k8s_targets = {}
 pod_threads = {}  # pod key -> last INFO thread_count, kept while down
+down_reasons = {}  # (host, port) -> latest Diagnosis while down
 POLL_SECONDS = 5
 HISTORY_LEN = 60  # 5 minutes of samples
 
@@ -431,6 +433,7 @@ def poll_nodes():
             probe_errors = {k: error for k, (_, error) in results.items() if error}
             now = time.time()
             alive = {k: info is not None for k, info in infos.items()}
+            diagnose_down({k for k, up in alive.items() if not up})
             for k in set(history) - set(keys):
                 del history[k]
             for k, info in infos.items():
@@ -600,6 +603,7 @@ def api_get_nodes():
             "replication": replication(n),
             "cluster": bool(info and info.get("cluster_enabled")),
             "link": link(n["host"], n["port"]),
+            "down_reason": down_reason(node_key(n)),
         })
     return json.dumps(result)
 
@@ -953,6 +957,151 @@ def stop_ssh(n):
 STOPPERS = {"local": stop_local, "container": stop_container, "ssh": stop_ssh}
 
 
+class Diagnosis(NamedTuple):
+    source: Literal["process", "podman", "docker", "systemd", "ssh"]
+    state: Literal["crashed", "oom_killed", "stopped", "missing", "running_unreachable", "host_unreachable"]
+    summary: str
+    detail: str = ""
+    at: float = 0.0  # time of the check
+
+
+DIAGNOSE_SECONDS = 60
+DIAGNOSE_TIMEOUT = 15
+STAMP = re.compile(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|UTC|[+-]\d\d:\d\d)?")
+
+
+def clock(stamp):
+    """' at HH:MM' local time, or '' when unknown."""
+    m = STAMP.search(stamp or "")
+    if not m or not m.group(3) or m.group(1).startswith("0001"):
+        return ""
+    tz = "+00:00" if m.group(3) in ("Z", "UTC") else m.group(3)
+    return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}{tz}").astimezone().strftime(" at %H:%M")
+
+
+def signal_name(number):
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return f"signal {number}"
+
+
+def read_returncode(code):
+    if code is None:
+        return Diagnosis("process", "running_unreachable", "process running but its port does not answer")
+    if code < 0:
+        return Diagnosis("process", "crashed", f"killed by {signal_name(-code)}")
+    return Diagnosis("process", "stopped" if code == 0 else "crashed", f"exited with code {code}")
+
+
+def read_inspect(engine, name, returncode, stdout, stderr):
+    if returncode != 0:
+        if "no such" in stderr.lower():
+            return Diagnosis(engine, "missing", f"container {name} not found", stderr.strip())
+        return Diagnosis(engine, "host_unreachable", f"{engine} inspect failed", stderr.strip())
+    state = json.loads(stdout)[0]["State"]
+    status, code, error = state.get("Status", "unknown"), state.get("ExitCode", 0), state.get("Error") or ""
+    at = clock(state.get("FinishedAt"))
+    if status == "running":
+        return Diagnosis(engine, "running_unreachable", "container running but its port does not answer")
+    if state.get("OOMKilled"):
+        return Diagnosis(engine, "oom_killed", f"OOM killed (exit {code}){at}")
+    if status != "exited" or code == 0:
+        return Diagnosis(engine, "stopped", f"{status} (exit {code}){at}")
+    return Diagnosis(engine, "crashed", f"crashed (exit {code}){at}" + (f": {error}" if error else ""))
+
+
+def read_systemctl(returncode, stdout, stderr):
+    if returncode == 255:
+        lines = stderr.strip().splitlines()
+        return Diagnosis("ssh", "host_unreachable", "host unreachable" + (f": {lines[-1]}" if lines else ""),
+                         stderr.strip())
+    show, _, journal = stdout.partition("---\n")
+    p = dict(line.split("=", 1) for line in show.splitlines() if "=" in line)
+    active, result, status = p.get("ActiveState", ""), p.get("Result", ""), p.get("ExecMainStatus", "0")
+    at = clock(p.get("ExecMainExitTimestamp"))
+
+    def diagnosis(state, summary):
+        return Diagnosis("systemd", state, summary, journal.strip())
+
+    if p.get("LoadState") == "not-found":
+        return diagnosis("missing", "service not installed")
+    if active in ("active", "activating", "reloading", "deactivating"):
+        return diagnosis("running_unreachable", f"{p.get('SubState', active)} but its port does not answer")
+    if result in ("signal", "core-dump"):
+        name = signal_name(int(status)).removeprefix("SIG") if status.isdigit() else status
+        return diagnosis("crashed", f"failed (signal {name}){at}")
+    if result == "oom-kill":
+        return diagnosis("oom_killed", f"OOM killed{at}")
+    if result == "exit-code":
+        return diagnosis("crashed", f"failed (exit {status}){at}")
+    if result in ("success", ""):
+        return diagnosis("stopped", f"{active or 'unknown'}{at}")
+    return diagnosis("crashed", f"failed ({result}){at}")
+
+
+def diagnose_local(n):
+    entry = processes.get(node_key(n))
+    if not entry:
+        return Diagnosis("process", "stopped", "no process started by this Fleet Manager")
+    return read_returncode(entry["proc"].poll())
+
+
+def diagnose_container(n):
+    engine, connection, name = n["engine"], n.get("connection"), n["container_name"]
+    try:
+        r = subprocess.run(container_cmd(engine, connection, "inspect", name),
+                           capture_output=True, text=True, timeout=DIAGNOSE_TIMEOUT)
+        d = read_inspect(engine, name, r.returncode, r.stdout, r.stderr)
+        if r.returncode == 0:
+            logs = subprocess.run(container_cmd(engine, connection, "logs", "--tail", "20", name), text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=DIAGNOSE_TIMEOUT)
+            d = d._replace(detail=logs.stdout.strip())
+        return d
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return Diagnosis(engine, "host_unreachable", f"{engine} did not answer", str(e))
+
+
+def diagnose_ssh(n):
+    try:
+        r = subprocess.run(remote.diagnose_command(n), capture_output=True, text=True, timeout=DIAGNOSE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return Diagnosis("ssh", "host_unreachable", f"host unreachable (ssh timed out after {DIAGNOSE_TIMEOUT}s)")
+    return read_systemctl(r.returncode, r.stdout, r.stderr)
+
+
+DIAGNOSERS = {"local": diagnose_local, "container": diagnose_container, "ssh": diagnose_ssh}
+diagnose_pool = ThreadPoolExecutor(max_workers=8)
+diagnosing = set()  # node keys with a diagnosis in flight
+
+
+def run_diagnoser(key, n, diagnose):
+    try:
+        down_reasons[key] = diagnose(n)._replace(at=time.time())
+    except Exception as e:
+        print(f"diagnosing {key} failed: {e}", file=sys.stderr)
+    finally:
+        diagnosing.discard(key)
+
+
+def diagnose_down(down):
+    """Diagnoses newly down nodes, then each again every DIAGNOSE_SECONDS."""
+    for k in set(down_reasons) - down:
+        down_reasons.pop(k, None)
+    for k in down - diagnosing:
+        n = find_node(k)
+        diagnose = DIAGNOSERS.get(n["runtime"]) if n else None
+        last = down_reasons.get(k)
+        if diagnose and (not last or time.time() - last.at >= DIAGNOSE_SECONDS):
+            diagnosing.add(k)
+            diagnose_pool.submit(run_diagnoser, k, n, diagnose)
+
+
+def down_reason(key):
+    d = down_reasons.get(key)
+    return d._asdict() if d else None
+
+
 @app.route("/api/nodes/stop", method="POST")
 def api_stop_node():
     response.content_type = "application/json"
@@ -1087,6 +1236,7 @@ def node_metrics(n, metrics):
         "threads": specified_threads(n),
         "series": {name: [s[name] for s in samples] for name in metrics},
         "warnings": [name for name in metrics if breached(name, latest.get(name))],
+        "down_reason": down_reason(node_key(n)),
     }
 
 
@@ -1573,6 +1723,7 @@ PAGE_CSS = """  *, *::before, *::after { box-sizing: border-box; margin: 0; padd
   .node-row.open::after { content: "\\25BE"; color: #58a6ff; }
   .node-row .node-label { flex: 1 0 auto; }
   .node-row .badge { white-space: nowrap; }
+  .node-row .pod-error { flex-basis: 100%; margin: 0; }
   .node-drawer { padding: 12px; margin-bottom: 4px; border: 1px solid #30363d; border-top: none;
                   border-radius: 0 0 6px 6px; background: #0d1117; display: flex; flex-direction: column; gap: 10px; }
   #drawer-info { font-size: 11px; color: #8b949e; font-family: monospace; overflow-wrap: anywhere; }
@@ -1755,6 +1906,10 @@ function podError(p, alive) {
   return `<div class="pod-error" title="${escHtml(p.error)}">${escHtml(short)}</div>`;
 }
 
+function downLine(r) {
+  return r ? `<div class="pod-error" title="${escHtml(r.detail || r.summary)}">${escHtml(`${r.source}: ${r.summary}`)}</div>` : '';
+}
+
 function podHead(name, role, forward) {
   return `${escHtml(name)}
     <span class="badge ${role === 'master' ? 'primary' : ''}">${escHtml(role || 'awaiting role')}</span>${forwardBadge(forward)}`;
@@ -1799,7 +1954,10 @@ document.title = `${host}:${port} · Dragonfly`;
 async function refresh() {
   const d = await api('GET', `/api/nodes/${encodeURIComponent(host)}/${port}/metrics`);
   if (d.error) { $('tiles').innerHTML = `<div class="empty-state">${escHtml(d.error)}</div>`; return; }
-  $('node-status').textContent = d.node.alive ? 'last 5 minutes, refreshed every 5s' : 'node is down or unreachable';
+  const r = d.node.down_reason;
+  $('node-status').textContent = d.node.alive ? 'last 5 minutes, refreshed every 5s'
+    : r ? `${r.source}: ${r.summary}` : 'node is down or unreachable';
+  $('node-status').title = r ? r.detail : '';
   $('tiles').innerHTML = tiles(d.metrics, d.node);
   series = d.node.series;
   $('replication').innerHTML = replicationHtml(d.replication);
@@ -1913,6 +2071,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h2>Nodes</h2>
     <div id="node-list"><div class="empty-state">No nodes yet.</div></div>
     <div id="node-drawer" class="node-drawer" hidden>
+      <div id="drawer-down"></div>
       <div id="drawer-info"></div>
       <div id="drawer-actions"></div>
       <div id="drawer-repl">
@@ -2097,7 +2256,7 @@ function nodeRow(n) {
   }
   return `<div class="node-row" data-key="${escHtml(key)}" onclick="toggleDrawer(this.dataset.key)">
       <div class="dot ${n.alive ? 'up' : 'down'}"></div>
-      <span class="node-label">${escHtml(key)}</span>${badge}
+      <span class="node-label">${escHtml(key)}</span>${badge}${downLine(n.down_reason)}
     </div>`;
 }
 
@@ -2133,6 +2292,8 @@ function renderDrawer() {
   const el = $('drawer-actions');
   if (el.dataset.html !== actions) el.innerHTML = el.dataset.html = actions;
   $('drawer-repl').hidden = !n.alive;
+  const down = downLine(n.down_reason), downEl = $('drawer-down');
+  if (downEl.dataset.html !== down) downEl.innerHTML = downEl.dataset.html = down;
   // re-inserting would blur inputs and close selects
   if (row.nextElementSibling !== drawer) row.after(drawer);
 }
@@ -2317,7 +2478,7 @@ async function refreshMetrics() {
       metricCard(d.metrics, p, podHead(p.name, p.role, p), 'Open all metrics for this pod in a new tab', podError(p, p.alive)))));
   const nodeCards = d.nodes.map(n => metricCard(d.metrics, n,
     `${escHtml(n.host)}:${n.port}${n.alive ? '' : ' <span class="badge">down or unreachable</span>'}`,
-    'Open all metrics for this node in a new tab'));
+    'Open all metrics for this node in a new tab', downLine(n.down_reason)));
   el.innerHTML = (podGroups.length ? `<h3>K8s Fleet</h3>${podGroups.join('')}` : '')
     + `<h3>Other Fleet</h3>${nodeCards.length ? cards(nodeCards) : empty}`;
 }
