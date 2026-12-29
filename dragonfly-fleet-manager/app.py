@@ -576,7 +576,12 @@ def get_topology(host, port):
 
 @app.route("/")
 def index():
-    return DASHBOARD_HTML
+    return HOME_HTML
+
+
+@app.route("/other")
+def other_page():
+    return OTHER_HTML
 
 
 @app.route("/api/nodes", method="GET")
@@ -2283,26 +2288,17 @@ CRON_PRESETS = """    <datalist id="cron-presets">
     </datalist>
 """
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+OTHER_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Dragonfly Fleet Manager</title>
+<title>Other Dragonfly instances</title>
 <style>
 """ + PAGE_CSS + """</style>
 </head>
 <body>
 
-<h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span><a class="nav" href="/k8s">Manage Kubernetes →</a>
-  <details id="fleet-cpu" class="fleet-stat"><summary id="cpu-total"></summary>
-    <div class="fleet-panel">
-      <details id="cpu-k8s"><summary id="cpu-k8s-sum"></summary><div class="inner" id="cpu-k8s-body"></div></details>
-      <details id="cpu-other"><summary id="cpu-other-sum"></summary><div class="inner" id="cpu-other-body"></div></details>
-      <div class="note">Configured: each instance's thread count, or a pod's CPU limit rounded up.
-        Active: V-CPU Count of the instances answering right now.
-        Down: configured vCPU of instances not answering, so Configured = Active + Down. A down instance whose thread count was never learned adds nothing and is counted as vCPU unknown.</div>
-    </div>
-  </details></h1>
+<h1>Other Dragonfly instances &nbsp;<span>&#x25C6;</span><a class="nav" href="/">← Fleet</a></h1>
 
 <div class="layout">
   <!-- Left panel: node management -->
@@ -2685,41 +2681,14 @@ async function saveThresholds() {
 async function refreshMetrics() {
   const d = await api('GET', '/api/metrics');
   if (!thresholdFormBuilt) buildThresholdForm(d.metrics);
-  const count = d.nodes.concat(d.pods).reduce((sum, n) => sum + n.warnings.length, 0);
+  const count = d.nodes.reduce((sum, n) => sum + n.warnings.length, 0);
   $('warn-count').textContent = count ? `${count} warning${count > 1 ? 's' : ''}` : '';
-  const sum = vals => vals.reduce((a, b) => a + (b || 0), 0);
-  const active = rows => rows.filter(r => r.alive && r.cpu_count != null);
-  const usage = rows => `<b>${sum(active(rows).map(r => r.cpu_count))}</b><span class="muted">of ${sum(rows.map(r => r.threads))} configured</span>`;
-  const across = (rows, noun) => `<span class="muted">, across ${active(rows).length} of ${rows.length} ${noun}${rows.length === 1 ? '' : 's'}</span>`;
-  const line = (label, value) => `<div class="cpu-line"><span>${label}</span><span>${value}</span></div>`;
-  const others = d.nodes.map(n => ({...n, cpu_count: n.series.cpu_count.at(-1)}));
-  const fleet = others.concat(d.k8s);
-  const down = fleet.filter(r => !r.alive);
-  const unknown = down.filter(r => r.threads == null).length;
-  const amber = s => `<span style="color:#d29922">${s}</span>`;
-  const downNote = !down.length ? '' : ` <span class="muted">(</span>${amber(`${down.length} instance${down.length === 1 ? '' : 's'} down`)}${
-    unknown ? `<span class="muted">, ${down.length === 1 ? '' : `${unknown} with `}vCPU unknown</span>` : ''}<span class="muted">)</span>`;
-  $('cpu-total').innerHTML = `<span>Total Dragonfly vCPU Usage:<b>${sum(fleet.map(r => r.threads))}</b>Configured ·<b>${
-    sum(active(fleet).map(r => r.cpu_count))}</b>Active ·<b>${sum(down.map(r => r.threads))}</b>Down${downNote}</span>`;
-  $('cpu-k8s').hidden = !d.k8s.length;
-  $('cpu-k8s-sum').innerHTML = `<span>K8s Fleet${usage(d.k8s)}${across(d.k8s, 'pod')}</span>`;
-  $('cpu-k8s-body').innerHTML = Object.entries(Object.groupBy(d.k8s, r => r.instance))
-    .map(([name, rows]) => line(escHtml(name), usage(rows) + across(rows, 'pod'))).join('');
-  $('cpu-other-sum').innerHTML = `<span>Other Fleet${usage(others)}${across(others, 'instance')}</span>`;
-  $('cpu-other-body').innerHTML = others.map(n => line(`${escHtml(n.host)}:${n.port} <span class="badge">${escHtml(n.runtime)}</span>`,
-    `${n.alive ? `<b>${n.cpu_count ?? '–'}</b>` : 'down '}<span class="muted">of ${n.threads ?? '–'} configured</span>`)).join('');
   const el = $('metric-cards');
   const empty = '<div class="empty-state">No nodes yet.</div>';
-  if (!d.nodes.length && !d.pods.length) { el.innerHTML = empty; return; }
-  const cards = list => `<div class="metric-cards">${list.join('')}</div>`;
-  const podGroups = Object.entries(Object.groupBy(d.pods, p => p.instance)).map(([name, pods]) =>
-    `<div class="fleet-instance">${escHtml(name)}</div>` + cards(pods.map(p =>
-      metricCard(d.metrics, p, podHead(p.name, p.role, p), 'Open all metrics for this pod in a new tab', podError(p, p.alive)))));
   const nodeCards = d.nodes.map(n => metricCard(d.metrics, n,
     `${escHtml(n.host)}:${n.port}${n.alive ? '' : ' <span class="badge">down or unreachable</span>'}`,
     'Open all metrics for this node in a new tab', downLine(n.down_reason)));
-  el.innerHTML = (podGroups.length ? `<h3>K8s Fleet</h3>${podGroups.join('')}` : '')
-    + `<h3>Other Fleet</h3>${nodeCards.length ? cards(nodeCards) : empty}`;
+  el.innerHTML = nodeCards.length ? `<div class="metric-cards">${nodeCards.join('')}</div>` : empty;
 }
 
 const WHERE = {
@@ -2893,6 +2862,92 @@ setInterval(refreshMetrics, 5000);
 </script>
 </body>
 </html>"""
+
+
+HOME_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dragonfly Fleet Manager</title>
+<style>
+""" + PAGE_CSS + """  .home-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 1100px; }
+  .home-card { display: block; padding: 18px 20px; border: 1px solid #30363d; border-radius: 8px; background: #161b22;
+               color: #8b949e; font-size: 13px; text-decoration: none; }
+  .home-card:hover { border-color: #58a6ff; }
+  .home-card h2 { color: #58a6ff; font-size: 18px; text-transform: none; letter-spacing: 0; margin-bottom: 6px; }
+  .home-card .stat { margin-top: 12px; color: #e6edf3; font-size: 14px; }
+  .home-card .warn { color: #d29922; }
+</style>
+</head>
+<body>
+<h1>Dragonfly Fleet Manager &nbsp;<span>&#x25C6;</span>
+  <details id="fleet-cpu" class="fleet-stat"><summary id="cpu-total"></summary>
+    <div class="fleet-panel">
+      <details id="cpu-k8s"><summary id="cpu-k8s-sum"></summary><div class="inner" id="cpu-k8s-body"></div></details>
+      <details id="cpu-other"><summary id="cpu-other-sum"></summary><div class="inner" id="cpu-other-body"></div></details>
+      <div class="note">Configured: each instance's thread count, or a pod's CPU limit rounded up.
+        Active: V-CPU Count of the instances answering right now.
+        Down: configured vCPU of instances not answering, so Configured = Active + Down. A down instance whose thread count was never learned adds nothing and is counted as vCPU unknown.</div>
+    </div>
+  </details></h1>
+<div class="section home-cards">
+  <a class="home-card" href="/k8s">
+    <h2>Manage Kubernetes →</h2>
+    <div>Dragonfly instances run by the dragonfly-operator: watch contexts, create and edit instances, check HA, run failover drills, and set up node remediation.</div>
+    <div class="stat" id="k8s-stat">Loading…</div>
+  </a>
+  <a class="home-card" href="/other">
+    <h2>Manage Other →</h2>
+    <div>Dragonfly outside Kubernetes: local processes, podman or Docker containers, remote VMs over ssh, and existing instances you add.</div>
+    <div class="stat" id="other-stat">Loading…</div>
+  </a>
+</div>
+<script>
+""" + PAGE_JS + """
+const plural = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
+const warn = s => `<span class="warn">${s}</span>`;
+
+async function refresh() {
+  const [d, k] = await Promise.all([api('GET', '/api/metrics'), api('GET', '/api/k8s')]);
+  const sum = vals => vals.reduce((a, b) => a + (b || 0), 0);
+  const active = rows => rows.filter(r => r.alive && r.cpu_count != null);
+  const usage = rows => `<b>${sum(active(rows).map(r => r.cpu_count))}</b><span class="muted">of ${sum(rows.map(r => r.threads))} configured</span>`;
+  const across = (rows, noun) => `<span class="muted">, across ${active(rows).length} of ${rows.length} ${noun}${rows.length === 1 ? '' : 's'}</span>`;
+  const line = (label, value) => `<div class="cpu-line"><span>${label}</span><span>${value}</span></div>`;
+  const others = d.nodes.map(n => ({...n, cpu_count: n.series.cpu_count.at(-1)}));
+  const fleet = others.concat(d.k8s);
+  const down = fleet.filter(r => !r.alive);
+  const unknown = down.filter(r => r.threads == null).length;
+  const amber = s => `<span style="color:#d29922">${s}</span>`;
+  const downNote = !down.length ? '' : ` <span class="muted">(</span>${amber(`${down.length} instance${down.length === 1 ? '' : 's'} down`)}${
+    unknown ? `<span class="muted">, ${down.length === 1 ? '' : `${unknown} with `}vCPU unknown</span>` : ''}<span class="muted">)</span>`;
+  $('cpu-total').innerHTML = `<span>Total Dragonfly vCPU Usage:<b>${sum(fleet.map(r => r.threads))}</b>Configured ·<b>${
+    sum(active(fleet).map(r => r.cpu_count))}</b>Active ·<b>${sum(down.map(r => r.threads))}</b>Down${downNote}</span>`;
+  $('cpu-k8s').hidden = !d.k8s.length;
+  $('cpu-k8s-sum').innerHTML = `<span>K8s Fleet${usage(d.k8s)}${across(d.k8s, 'pod')}</span>`;
+  $('cpu-k8s-body').innerHTML = Object.entries(Object.groupBy(d.k8s, r => r.instance))
+    .map(([name, rows]) => line(escHtml(name), usage(rows) + across(rows, 'pod'))).join('');
+  $('cpu-other-sum').innerHTML = `<span>Other Fleet${usage(others)}${across(others, 'instance')}</span>`;
+  $('cpu-other-body').innerHTML = others.map(n => line(`${escHtml(n.host)}:${n.port} <span class="badge">${escHtml(n.runtime)}</span>`,
+    `${n.alive ? `<b>${n.cpu_count ?? '–'}</b>` : 'down '}<span class="muted">of ${n.threads ?? '–'} configured</span>`)).join('');
+  const instances = k.scopes.flatMap(s => s.instances), pods = instances.flatMap(i => i.pods);
+  const ready = instances.reduce((a, i) => a + i.ready, 0), broken = k.scopes.filter(s => s.error).length;
+  $('k8s-stat').innerHTML = !k.scopes.length ? 'No contexts watched yet.'
+    : `${plural(k.scopes.length, 'context')} watched · ${plural(instances.length, 'instance')} · ${ready} of ${plural(pods.length, 'pod')} ready`
+      + (ready < pods.length ? ` · ${warn(`${pods.length - ready} not ready`)}` : '')
+      + (broken ? ` · ${warn(`${plural(broken, 'context')} unreachable`)}` : '');
+  const up = d.nodes.filter(n => n.alive).length, warnings = d.nodes.reduce((a, n) => a + n.warnings.length, 0);
+  $('other-stat').innerHTML = !d.nodes.length ? 'No instances yet.'
+    : `${plural(d.nodes.length, 'instance')} · ${up} up` + (up < d.nodes.length ? ` · ${warn(`${d.nodes.length - up} down`)}` : '')
+      + (warnings ? ` · ${warn(plural(warnings, 'warning'))}` : '');
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
+"""
 
 
 K8S_HTML = """<!DOCTYPE html>
