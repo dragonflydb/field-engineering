@@ -726,3 +726,79 @@ class Forward:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
+
+
+DRILL_WRITE_SECONDS, DRILL_BUDGET, DRILL_CLEANUP = 10, 120, 600
+PAUSE = {"writing": 0.05, "killed": 0.2, "failed": 1}  # seconds between steps
+
+
+class Drill:
+    """Failover drill state machine; io makes the cluster and Redis calls."""
+
+    def __init__(self, io, clock, run):
+        self.io, self.clock, self.run = io, clock, run
+        self.started = self.entered = clock()
+        self.state, self.log, self.acked, self.sent = "writing", [], [], 0
+        self.new = self.downtime = self.lost = None
+        self.next_resolve, self.cleanup_pending = 0, True
+        self.old = io.master()  # (pod name, uid)
+        if self.old:
+            self.say(f"writing drill:{run}:* keys to master {self.old[0]}")
+        else:
+            self.fail("no ready master pod")
+
+    @property
+    def done(self):
+        # a drill that wrote nothing has nothing to clean
+        return self.state == "cleaned" or (self.state == "failed" and not (self.cleanup_pending and self.sent))
+
+    def say(self, line):
+        self.log.append(f"{self.clock() - self.started:5.1f}s {line}")
+
+    def enter(self, state, line):
+        self.state, self.entered = state, self.clock()
+        self.say(line)
+
+    def fail(self, reason):
+        self.enter("failed", f"failed: {reason}")
+
+    def write(self, pod):
+        self.sent += 1
+        key = f"drill:{self.run}:{self.sent}"
+        if self.io.write(pod, key):
+            self.acked.append(key)
+            return True
+        return False
+
+    def step(self):
+        now = self.clock()
+        if self.state == "writing":
+            self.write(self.old[0])
+            if now - self.entered >= DRILL_WRITE_SECONDS:
+                self.io.delete_pod(self.old[0])
+                self.enter("killed", f"deleted master pod {self.old[0]} after {len(self.acked)} acknowledged writes")
+        elif self.state == "killed":
+            if now - self.entered > DRILL_BUDGET:
+                return self.fail(f"no master elected within {DRILL_BUDGET} s")
+            if now >= self.next_resolve:
+                self.next_resolve = now + 1
+                m = self.io.master()
+                self.new = m if m and m[1] != self.old[1] else None
+            if self.new and self.write(self.new[0]):
+                self.downtime = now - self.entered
+                self.enter("recovered", f"master {self.old[0]} → {self.new[0]}, first write after {self.downtime:.1f} s")
+        elif self.state == "recovered":
+            self.lost = len(self.io.missing(self.new[0], self.acked))
+            self.enter("verified", f"{self.lost} of {len(self.acked)} acknowledged keys lost")
+        elif self.state == "verified":
+            self.say(f"deleted {self.io.clean(self.new[0], f'drill:{self.run}:*')} drill keys")
+            self.enter("cleaned", f"master {self.old[0]} → {self.new[0]}, first write after {self.downtime:.1f} s, "
+                                  f"{self.lost} of {len(self.acked)} acknowledged keys lost")
+        elif self.state == "failed" and self.cleanup_pending and self.sent:
+            if now - self.entered > DRILL_CLEANUP:
+                self.cleanup_pending = False
+                return self.say(f"gave up cleaning; delete the drill:{self.run}:* keys by hand")
+            m = self.io.master()
+            if m:
+                self.cleanup_pending = False
+                self.say(f"deleted {self.io.clean(m[0], f'drill:{self.run}:*')} leftover drill keys from {m[0]}")

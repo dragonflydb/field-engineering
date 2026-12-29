@@ -1739,6 +1739,124 @@ def api_k8s_nhc_create():
     return json.dumps({"ok": True, "output": output})
 
 
+class DrillIO:
+    """Cluster and Redis calls for one instance's failover drill."""
+
+    def __init__(self, context, namespace, name, secret):
+        self.context, self.namespace, self.name, self.secret = context, namespace, name, secret
+        self.forward, self.pod = None, None
+
+    def master(self):
+        try:
+            pods = json.loads(k8s.kubectl("--context", self.context, "-n", self.namespace, "get", "pods",
+                                          "-l", f"app={self.name},role=master", "-o", "json"))["items"]
+        except (RuntimeError, ValueError):
+            return None
+        ready = [p for p in pods if k8s.pod_ready(p) and not p["metadata"].get("deletionTimestamp")]
+        return (ready[0]["metadata"]["name"], ready[0]["metadata"]["uid"]) if ready else None
+
+    def client(self, pod):
+        if self.pod != pod or self.forward.broken():
+            if self.forward:
+                self.forward.stop()
+            self.pod, self.forward = pod, k8s.Forward(self.context, self.namespace, pod, None, ADMIN_PORT, 0)
+        deadline = time.time() + k8s.TIMEOUT
+        while not self.forward.port and not self.forward.broken() and time.time() < deadline:
+            time.sleep(0.1)
+        if not self.forward.port:
+            raise ConnectionError(f"port-forward to {pod}: {self.forward.error()}")
+        return redis.Redis(port=self.forward.port, password=self.secret, socket_connect_timeout=0.5,
+                           socket_timeout=0.5, retry=Retry(NoBackoff(), 0))
+
+    def write(self, pod, key):
+        try:
+            return bool(self.client(pod).set(key, 1))
+        except (redis.RedisError, OSError):
+            return False
+
+    def delete_pod(self, pod):
+        k8s.kubectl("--context", self.context, "-n", self.namespace, "delete", "pod", pod, "--wait=false")
+
+    def missing(self, pod, keys):
+        c, gone = self.client(pod), []
+        for i in range(0, len(keys), 500):
+            batch = keys[i:i + 500]
+            pipe = c.pipeline(transaction=False)
+            for key in batch:
+                pipe.exists(key)
+            gone += [key for key, found in zip(batch, pipe.execute()) if not found]
+        return gone
+
+    def clean(self, pod, pattern):
+        c, n = self.client(pod), 0
+        batch = []
+        for key in c.scan_iter(match=pattern, count=1000):
+            batch.append(key)
+            if len(batch) == 500:
+                n += c.delete(*batch)
+                batch = []
+        return n + (c.delete(*batch) if batch else 0)
+
+    def close(self):
+        if self.forward:
+            self.forward.stop()
+
+
+drills = {}  # (context, namespace, name) -> k8s.Drill, the latest per instance
+
+
+def run_drill(drill):
+    try:
+        while not drill.done:
+            drill.step()
+            time.sleep(k8s.PAUSE.get(drill.state, 0))
+    except Exception as e:  # any surprise must still end the drill
+        drill.fail(str(e))
+        drill.cleanup_pending = False
+    finally:
+        drill.io.close()
+
+
+def find_instance(context, namespace, name):
+    return next((i for s in k8s_view if s["context"] == context for i in s["instances"]
+                 if i["namespace"] == namespace and i["name"] == name), None)
+
+
+@app.route("/api/k8s/drill", method="POST")
+def api_k8s_drill_start():
+    response.content_type = "application/json"
+    data = request.json or {}
+    try:
+        where = read_instance(data)
+    except ValueError as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    if data.get("confirm") != where["name"]:
+        return json.dumps({"ok": False, "error": f"type {where['name']} to confirm"})
+    key = (where["context"], where["namespace"], where["name"])
+    if key in drills and not drills[key].done:
+        return json.dumps({"ok": False, "error": "a drill is already running on this instance"})
+    i = find_instance(*key)
+    if not i or i["ready"] < 2:
+        return json.dumps({"ok": False, "error": "the drill needs at least 2 ready pods"})
+    secret, secret_error = password(where["context"], where["namespace"], i["auth"])
+    if secret_error:
+        return json.dumps({"ok": False, "error": secret_error})
+    drill = drills[key] = k8s.Drill(DrillIO(*key, secret), time.time, f"{int(time.time())}")
+    threading.Thread(target=run_drill, args=(drill,), daemon=True).start()
+    return json.dumps({"ok": True})
+
+
+@app.route("/api/k8s/drill", method="GET")
+def api_k8s_drill():
+    response.content_type = "application/json"
+    q = request.query
+    drill = drills.get((q.get("context"), q.get("namespace"), q.get("name")))
+    if not drill:
+        return json.dumps({"ok": False, "error": "no drill has run on this instance"})
+    since = int(q.get("since") or 0)
+    return json.dumps({"ok": True, "log": drill.log[since:], "state": drill.state, "done": drill.done})
+
+
 @app.route("/api/k8s/delete", method="POST")
 def api_k8s_delete():
     response.content_type = "application/json"
@@ -2864,6 +2982,19 @@ K8S_HTML = """<!DOCTYPE html>
     </div>
   </details>
   <div id="e-result" class="c-out" hidden></div>
+  <details id="f-box" ontoggle="if (this.open) followDrill(target)">
+    <summary>Failover drill</summary>
+    <div class="inner">
+      <div>Deletes the master pod of <b id="f-name"></b> and measures how long writes stop and whether acknowledged writes are lost.
+        It writes <code>drill:&lt;run&gt;:*</code> keys through a port-forward for 10 seconds, deletes the master, waits up to 120 seconds for a new master, then checks and deletes its keys.
+        An unplanned failover can lose the last writes, so run it on a test instance or at a quiet time.</div>
+      <div class="form-row" style="margin-top:8px">
+        <input id="f-confirm" style="width:220px" oninput="drillChanged()">
+        <button id="f-go" class="btn danger" disabled onclick="runDrill()">Run drill</button>
+      </div>
+      <div id="f-log" class="c-out" hidden></div>
+    </div>
+  </details>
   <details id="d-box">
     <summary>Delete</summary>
     <div class="inner" id="d-form">
@@ -2970,6 +3101,9 @@ function render() {
   $('i-park').append(panel);
   el.innerHTML = el.dataset.html = html;
   el.querySelector('.i-slot')?.append(panel);
+  const open = target && lastData.flatMap(s => s.context === target.context ? s.instances : [])
+    .find(i => i.namespace === target.namespace && i.name === target.name);
+  $('f-box').hidden = !(open && open.ready >= 2);
   if (focused) focused.focus();
 }
 
@@ -2977,17 +3111,51 @@ let target = null;  // { context, namespace, name } of the open drawer
 let specHash = null;
 let edited = null;  // edit form JSON that last previewed cleanly with changes
 
+function drillChanged() {
+  $('f-go').disabled = !target || $('f-confirm').value !== target.name;
+}
+
+async function runDrill() {
+  $('f-go').disabled = true;
+  const d = await api('POST', '/api/k8s/drill', { ...target, confirm: $('f-confirm').value });
+  if (!d.ok) { $('f-log').hidden = false; $('f-log').textContent = d.error; drillChanged(); return; }
+  followDrill(target);
+}
+
+let following = null;  // the instance whose drill log is polled
+
+async function followDrill(want) {
+  if (!want || following === want) return;
+  following = want;
+  let since = 0;
+  $('f-log').innerHTML = '';
+  while (following === want && want === target) {
+    const d = await api('GET', '/api/k8s/drill?' + new URLSearchParams({ ...want, since }));
+    if (!d.ok) break;
+    $('f-log').hidden = false;
+    $('f-log').innerHTML += d.log.map(l => `<div>${escHtml(l)}</div>`).join('');
+    since += d.log.length;
+    if (d.done) { $('f-confirm').value = ''; break; }
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  if (following === want) following = null;
+  drillChanged();
+}
+
 function toggle(row) {
   openKey = openKey === row.key ? null : row.key;
   target = openKey && { context: row.context, namespace: row.namespace, name: row.name };
-  for (const id of ['e-box', 'd-box']) $(id).open = false;
+  for (const id of ['e-box', 'd-box', 'f-box']) $(id).open = false;
+  $('f-log').hidden = true;
+  $('f-confirm').value = '';
   for (const id of ['e-result', 'e-changes']) $(id).hidden = true;
   for (const id of ['e-error', 'd-error']) $(id).textContent = '';
   $('d-confirm').value = '';
   $('d-secret').checked = $('d-volumes').checked = false;
   if (target) {
     $('d-name').textContent = target.name;
-    $('d-confirm').placeholder = `Type ${target.name} to confirm`;
+    $('d-confirm').placeholder = $('f-confirm').placeholder = `Type ${target.name} to confirm`;
+    $('f-name').textContent = target.name;
     loadInstance();
   }
   render();
