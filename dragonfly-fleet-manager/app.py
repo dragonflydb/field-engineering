@@ -1723,8 +1723,15 @@ def api_k8s_nhc_preview():
         context, nhc = read_nhc(request.json or {})
     except ValueError as e:
         return json.dumps({"ok": False, "yaml": "", "error": str(e)})
-    result = k8s.preview(context, [nhc])
-    return json.dumps({"ok": not result["error"], **result})
+    version = (request.json or {}).get("resource_version")
+    if not version:
+        result = k8s.preview(context, [nhc])
+        return json.dumps({"ok": not result["error"], **result})
+    try:
+        text = k8s.patch_nhc(context, nhc, version, "--dry-run=server", "-o", "yaml")
+    except RuntimeError as e:
+        return json.dumps({"ok": False, "yaml": "", "error": stale(str(e))})
+    return json.dumps({"ok": True, "yaml": text, "error": None})
 
 
 @app.route("/api/k8s/nhc/create", method="POST")
@@ -1734,6 +1741,40 @@ def api_k8s_nhc_create():
         context, nhc = read_nhc(request.json or {})
         output = k8s.create(context, [nhc])
     except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    k8s_wake.set()
+    return json.dumps({"ok": True, "output": output})
+
+
+def stale(error):
+    if "the object has been modified" in error:
+        return "Someone changed this NodeHealthCheck since you opened it. Close the form and click Edit again."
+    return error
+
+
+@app.route("/api/k8s/nhc/update", method="POST")
+def api_k8s_nhc_update():
+    response.content_type = "application/json"
+    data = request.json or {}
+    try:
+        context, nhc = read_nhc(data)
+        output = k8s.patch_nhc(context, nhc, data.get("resource_version") or "")
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "error": stale(str(e))})
+    k8s_wake.set()
+    return json.dumps({"ok": True, "output": output})
+
+
+@app.route("/api/k8s/nhc/delete", method="POST")
+def api_k8s_nhc_delete():
+    response.content_type = "application/json"
+    data = request.json or {}
+    context, name = data.get("context") or "", data.get("name") or ""
+    if not name or data.get("confirm") != name:
+        return json.dumps({"ok": False, "error": f"type {name} to confirm"})
+    try:
+        output = k8s.delete_nhc(context, name)
+    except RuntimeError as e:
         return json.dumps({"ok": False, "error": str(e)})
     k8s_wake.set()
     return json.dumps({"ok": True, "output": output})
@@ -2869,6 +2910,8 @@ K8S_HTML = """<!DOCTYPE html>
   .nr { margin: 4px 0 8px; padding: 8px 10px; border: 1px solid #30363d; border-radius: 6px; font-size: 12px; color: #8b949e; }
   .nr-head { display: flex; align-items: center; gap: 8px; color: #e6edf3; font-size: 13px; margin-bottom: 4px; }
   .nr-head button { margin-left: auto; }
+  .nhc-row { display: flex; align-items: flex-start; gap: 8px; margin-top: 4px; }
+  .nhc-actions { margin-left: auto; flex: none; display: flex; gap: 6px; }
   .nr a { color: #58a6ff; }
   .ha-list .detail { color: #8b949e; font-family: monospace; }
   .ha-pass { color: #3fb950; } .ha-warn { color: #d29922; } .ha-unknown { color: #8b949e; }
@@ -2934,8 +2977,8 @@ K8S_HTML = """<!DOCTYPE html>
     </div>
   </details>
   <div id="c-result" class="c-out" hidden></div>
-  <div id="n-home"><details id="n-create" style="margin-top:8px" ontoggle="if (this.open) nhcContext(); else placeNhc(null)">
-    <summary>＋ NodeHealthCheck</summary>
+  <div id="n-home"><details id="n-create" style="margin-top:8px" ontoggle="if (this.open) nhcContext(); else { placeNhc(null); setEditing(null); }">
+    <summary id="n-title">＋ NodeHealthCheck</summary>
     <div class="inner" id="n-form">
       <div class="form-row">
         <div class="field"><label>Context</label><select id="n-context" onchange="nhcContext()"></select></div>
@@ -3070,10 +3113,13 @@ function remediationPanel(scope) {
     : r.installed === false ? `medik8s is not installed in this cluster, so pods on a failed node stay stuck until the node is fenced or tainted node.kubernetes.io/out-of-service.
       Node Health Check and a remediation operator such as Self Node Remediation install through OLM; Fleet Manager does not install them. <a href="${MEDIK8S}" target="_blank">medik8s docs ↗</a>`
     : !r.nhcs.length ? 'No NodeHealthChecks. Pods on a failed node stay stuck until the node is fenced or tainted node.kubernetes.io/out-of-service.'
-    : r.nhcs.map(n => `<div><b style="color:#e6edf3">${escHtml(n.name)}</b>
+    : r.nhcs.map(n => `<div class="nhc-row"><div><b style="color:#e6edf3">${escHtml(n.name)}</b>
         <span class="badge ${NHC_BADGE[n.state]}">${escHtml(n.phase || 'no status')}</span>
         ${n.observed == null ? '' : `${n.healthy}/${n.observed} nodes healthy · `}${escHtml(n.selector)} · min healthy ${escHtml(String(n.min_healthy ?? '–'))} · ${escHtml(n.template || 'no template')}
-        ${n.unhealthy.length ? `<span class="ha-warn"> · remediating ${escHtml(n.unhealthy.join(', '))}</span>` : ''}</div>`).join('');
+        ${n.unhealthy.length ? `<span class="ha-warn"> · remediating ${escHtml(n.unhealthy.join(', '))}</span>` : ''}</div>
+        <span class="nhc-actions" data-context="${escHtml(scope.context)}" data-name="${escHtml(n.name)}">
+          <button class="btn" onclick="editNhc(this.parentNode.dataset)">Edit</button>
+          <button class="btn danger" onclick="deleteNhc(this.parentNode.dataset)">Delete</button></span></div>`).join('');
   return `<div class="nr"><div class="nr-head">Node remediation${add}</div>${body}<div class="nhc-slot" data-context="${escHtml(scope.context)}"></div></div>`;
 }
 
@@ -3339,12 +3385,48 @@ $('c-form').addEventListener('input', formChanged);
 $('c-form').addEventListener('change', formChanged);
 
 let nhcPreviewed = null;  // form JSON that last previewed cleanly
+let nhcEditing = null;  // panel row of the NodeHealthCheck being edited
 
 function nhcForm() {
   let template = null;
   try { template = JSON.parse($('n-template').value); } catch (e) {}
   return { context: $('n-context').value, name: $('n-name').value.trim(), selector: $('n-selector').value.trim(),
-    min_healthy: $('n-min').value.trim(), template, unhealthy_seconds: $('n-seconds').value.trim() };
+    min_healthy: $('n-min').value.trim(), template, unhealthy_seconds: $('n-seconds').value.trim(),
+    resource_version: nhcEditing ? nhcEditing.resource_version : null };
+}
+
+function setEditing(row) {
+  const was = nhcEditing;
+  nhcEditing = row;
+  $('n-title').textContent = row ? `Edit NodeHealthCheck ${row.name}` : '＋ NodeHealthCheck';
+  $('n-go').textContent = row ? 'Save' : 'Create';
+  $('n-name').readOnly = $('n-context').disabled = !!row;
+  if (!row && was) { $('n-name').value = 'dragonfly-nodes'; $('n-min').value = '51%'; $('n-seconds').value = '300'; }
+  $('n-yaml').hidden = true;
+  $('n-error').textContent = '';
+  nhcPreviewed = null;
+}
+
+function nhcRow(where) {
+  const r = lastData.find(s => s.context === where.context)?.remediation;
+  return r && r.nhcs.find(n => n.name === where.name);
+}
+
+function editNhc(where) {
+  const row = nhcRow(where);
+  if (!row) return;
+  setEditing(row);
+  $('n-name').value = row.name;
+  openNhc(where.context);
+}
+
+async function deleteNhc(where) {
+  const typed = prompt(`Delete NodeHealthCheck ${where.name}? Nodes it covers stop being remediated. Type ${where.name} to confirm.`);
+  if (typed === null) return;
+  const d = await api('POST', '/api/k8s/nhc/delete', { ...where, confirm: typed });
+  if (!d.ok) return alert(d.error);
+  if (nhcEditing && nhcEditing.name === where.name) $('n-create').open = false;
+  refresh();
 }
 
 function nhcChanged() {
@@ -3355,12 +3437,18 @@ async function nhcContext() {
   const context = $('n-context').value;
   const hosts = [...new Set(lastData.filter(s => s.context === context)
     .flatMap(s => s.instances.flatMap(i => i.pods.map(p => p.node))).filter(Boolean))].sort();
-  $('n-selector').value = hosts.length ? `kubernetes.io/hostname in (${hosts.join(',')})` : '';
+  const f = nhcEditing && nhcEditing.form;
+  $('n-selector').value = f ? f.selector : hosts.length ? `kubernetes.io/hostname in (${hosts.join(',')})` : '';
+  if (f) { $('n-min').value = f.min_healthy; $('n-seconds').value = f.unhealthy_seconds ?? ''; }
   $('n-template').innerHTML = '<option value="">Loading…</option>';
   const d = await api('GET', '/api/k8s/nhc/templates?' + new URLSearchParams({ context }));
   $('n-template').innerHTML = d.templates.length
     ? d.templates.map(t => `<option value="${escHtml(JSON.stringify(t))}">${escHtml(`${t.kind} ${t.namespace}/${t.name}`)}</option>`).join('')
     : '<option value="">No remediation templates found</option>';
+  const t = f && f.template;
+  if (t) $('n-template').value = [...$('n-template').options].find(o => {
+    try { const v = JSON.parse(o.value); return v.kind === t.kind && v.namespace === t.namespace && v.name === t.name; } catch (e) { return false; }
+  })?.value ?? $('n-template').value;
   $('n-error').textContent = d.ok ? (d.templates.length ? '' : 'No remediation templates found. Install Self Node Remediation or Fence Agents Remediation first.') : d.error;
   nhcChanged();
 }
@@ -3395,7 +3483,7 @@ async function previewNhc() {
 
 async function createNhc() {
   $('n-go').disabled = true;
-  const d = await api('POST', '/api/k8s/nhc/create', nhcForm());
+  const d = await api('POST', nhcEditing ? '/api/k8s/nhc/update' : '/api/k8s/nhc/create', nhcForm());
   nhcPreviewed = null;
   if (!d.ok) { $('n-error').textContent = d.error; return; }
   $('n-error').textContent = '';

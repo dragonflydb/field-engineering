@@ -297,6 +297,28 @@ def nhc_manifest(name, selector, min_healthy, template, unhealthy_seconds):
                      "remediationTemplate": template, "unhealthyConditions": conditions}}
 
 
+def nhc_form(spec):
+    """NHC form values for editing a NodeHealthCheck."""
+    durations = [seconds(c.get("duration") or "") for c in spec.get("unhealthyConditions") or []]
+    selector = selector_text(spec.get("selector") or {})
+    return {"selector": "" if selector == "all nodes" else selector, "min_healthy": str(spec.get("minHealthy", "")),
+            "template": spec.get("remediationTemplate"), "unhealthy_seconds": int(min(durations)) if durations else None}
+
+
+def patch_nhc(context, nhc, resource_version, *flags):
+    """Change only the form's fields; resourceVersion refuses a stale edit."""
+    spec = dict(nhc["spec"])
+    # merge patch keeps unset keys, so null the absent half
+    spec["selector"] = {k: spec["selector"].get(k) or None for k in ("matchLabels", "matchExpressions")}
+    body = {"metadata": {"resourceVersion": resource_version}, "spec": spec}
+    return kubectl("--context", context, "patch", NHC, nhc["metadata"]["name"], "--type", "merge",
+                   "-p", json.dumps(body), *flags)
+
+
+def delete_nhc(context, name):
+    return kubectl("--context", context, "delete", NHC, name, "--wait=false")
+
+
 def read_nhcs(context):
     try:
         return json.loads(kubectl("--context", context, "get", NHC, "-o", "json"))["items"]
@@ -333,7 +355,8 @@ def remediation_view(nhcs):
                      "healthy": status.get("healthyNodes"), "observed": status.get("observedNodes"),
                      "unhealthy": [u["name"] for u in status.get("unhealthyNodes") or []],
                      "selector": selector_text(n["spec"].get("selector") or {}), "min_healthy": n["spec"].get("minHealthy"),
-                     "template": f"{template.get('kind')}/{template.get('name')}" if template else None})
+                     "template": f"{template.get('kind')}/{template.get('name')}" if template else None,
+                     "resource_version": n["metadata"].get("resourceVersion"), "form": nhc_form(n["spec"])})
     return {"installed": True, "error": None, "nhcs": rows}
 
 
