@@ -7,6 +7,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import datetime
 from typing import Callable, NamedTuple
 
 TIMEOUT = 10
@@ -58,9 +59,10 @@ class Facts(NamedTuple):
     """HA check inputs; a failed read holds its error."""
     df: dict
     pods: list  # pod objects of this instance
-    nodes: dict  # node name -> {"labels", "ready"}
+    nodes: dict  # node name -> {"labels", "ready", "status", "since"}
     pdbs: list
     operator_replicas: int | None  # None when no operator Deployment is found
+    nhcs: list | None = None  # None when medik8s is not installed
 
 
 class Check(NamedTuple):
@@ -166,6 +168,175 @@ def check_operator(f):
     return ("pass", f"Operator replicas: {n}") if n >= 2 else ("warn", f"Operator replicas: {n}, needs 2 or more")
 
 
+NHC = "nodehealthchecks.remediation.medik8s.io"
+TEMPLATE_KINDS = ("selfnoderemediationtemplates.self-node-remediation.medik8s.io",
+                  "fenceagentsremediationtemplates.fence-agents-remediation.medik8s.io",
+                  "machinedeletionremediationtemplates.machine-deletion-remediation.medik8s.io")
+ABSENT = "doesn't have a resource type"
+NHC_STATES = {"Enabled": "active", "Remediating": "active", "Paused": "paused", "Disabled": "disabled"}
+STATE_TEXT = {"paused": "is paused", "disabled": "is disabled", "silent": "reports no status (operator not running?)"}
+STUCK = "the pod stays stuck until the node is fenced or tainted node.kubernetes.io/out-of-service"
+
+
+def selects(selector, labels):
+    """Kubernetes LabelSelector semantics; an empty selector selects all."""
+    if any(labels.get(k) != v for k, v in (selector.get("matchLabels") or {}).items()):
+        return False
+    for e in selector.get("matchExpressions") or []:
+        has, value = e["key"] in labels, labels.get(e["key"])
+        if not {"In": has and value in (e.get("values") or []), "NotIn": value not in (e.get("values") or []),
+                "Exists": has, "DoesNotExist": not has}[e["operator"]]:
+            return False
+    return True
+
+
+def nhc_state(nhc):
+    if nhc["spec"].get("pauseRequests"):
+        return "paused"
+    return NHC_STATES.get((nhc.get("status") or {}).get("phase"), "silent")
+
+
+def covering(nhcs, labels):
+    """NHCs whose selector matches, active ones first."""
+    matching = [n for n in nhcs or [] if selects(n["spec"].get("selector") or {}, labels)]
+    return sorted(matching, key=lambda n: nhc_state(n) != "active")
+
+
+def seconds(duration):
+    """Go duration such as 300s or 5m0s."""
+    units = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    return sum(float(n) * units[u] for n, u in re.findall(r"([\d.]+)(ms|h|m|s)", duration))
+
+
+def span(s):
+    s = int(s)
+    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{s % 3600 // 60}m"
+
+
+def check_remediation(f):
+    nhcs = got(f.nhcs)
+    if nhcs is None:
+        return "warn", "medik8s NodeHealthCheck is not installed; pods on a failed node stay stuck until it is fenced"
+    hosts = sorted({p["spec"]["nodeName"] for p in f.pods if p["spec"].get("nodeName")})
+    if not hosts:
+        return "unknown", "No pods scheduled"
+    nodes, gaps, names = got(f.nodes), {}, set()
+    for host in hosts:
+        found = covering(nhcs, nodes.get(host, {}).get("labels", {}))
+        if found and nhc_state(found[0]) == "active":
+            names.add(found[0]["metadata"]["name"])
+            continue
+        reason = (f"NHC {found[0]['metadata']['name']} {STATE_TEXT[nhc_state(found[0])]} for" if found
+                  else "No NodeHealthCheck covers")
+        gaps.setdefault(reason, []).append(host)
+    if gaps:
+        return "warn", "; ".join(f"{reason} {', '.join(hs)}" for reason, hs in gaps.items())
+    return "pass", f"NHC {', '.join(sorted(names))} covers {', '.join(hosts)}"
+
+
+def node_down(pod, nodes, nhcs, now):
+    """Why the pod's node is not Ready and what recovers it."""
+    name = pod["spec"].get("nodeName")
+    node = nodes.get(name) if isinstance(nodes, dict) else None
+    if not node or node["ready"]:
+        return None
+    head = f"node {name} NotReady for {span(now - node['since'])}"
+    if isinstance(nhcs, RuntimeError):
+        return f"{head}; NodeHealthChecks unreadable: {nhcs}"
+    found = covering(nhcs, node["labels"])
+    if not found:
+        return f"{head}; no NodeHealthCheck covers {name}; {STUCK}"
+    nhc, nhc_name = found[0], found[0]["metadata"]["name"]
+    if nhc_state(nhc) != "active":
+        return f"{head}; NHC {nhc_name} {STATE_TEXT[nhc_state(nhc)]}; {STUCK}"
+    if any(u["name"] == name for u in (nhc.get("status") or {}).get("unhealthyNodes") or []):
+        return f"{head}; NHC {nhc_name} is remediating it"
+    after = next((seconds(c["duration"]) for c in nhc["spec"].get("unhealthyConditions") or []
+                  if c["type"] == "Ready" and c["status"] == node["status"]), None)
+    if after is None:
+        return f"{head}; NHC {nhc_name} has no condition for Ready={node['status']}"
+    if now - node["since"] < after:
+        return f"{head}; NHC {nhc_name} remediates after {span(after)}"
+    return f"{head}; NHC {nhc_name} was due to remediate after {span(after)} but reports none; is its operator running?"
+
+
+def selector_text(selector):
+    parts = [f"{k}={v}" for k, v in (selector.get("matchLabels") or {}).items()]
+    for e in selector.get("matchExpressions") or []:
+        values = f" ({','.join(e.get('values') or [])})"
+        parts.append({"In": f"{e['key']} in{values}", "NotIn": f"{e['key']} notin{values}",
+                      "Exists": e["key"], "DoesNotExist": f"!{e['key']}"}[e["operator"]])
+    return ", ".join(parts) or "all nodes"
+
+
+def parse_selector(text):
+    """kubectl-style: k=v, k in (a,b), k notin (a,b), k, !k."""
+    labels, exprs = {}, []
+    for part in (p.strip() for p in re.findall(r"[^,(]+(?:\([^)]*\))?", text)):
+        if m := re.fullmatch(r"([\w./-]+)\s+(in|notin)\s*\(([^)]*)\)", part):
+            values = [v.strip() for v in m[3].split(",") if v.strip()]
+            exprs.append({"key": m[1], "operator": "In" if m[2] == "in" else "NotIn", "values": values})
+        elif m := re.fullmatch(r"([\w./-]+)\s*=\s*([\w.-]*)", part):
+            labels[m[1]] = m[2]
+        elif m := re.fullmatch(r"!([\w./-]+)", part):
+            exprs.append({"key": m[1], "operator": "DoesNotExist"})
+        elif re.fullmatch(r"[\w./-]+", part):
+            exprs.append({"key": part, "operator": "Exists"})
+        elif part:
+            raise ValueError(f"cannot read node selector part: {part}")
+    if not labels and not exprs:
+        raise ValueError("node selector is empty")
+    return {k: v for k, v in (("matchLabels", labels), ("matchExpressions", exprs)) if v}
+
+
+def nhc_manifest(name, selector, min_healthy, template, unhealthy_seconds):
+    conditions = [{"type": "Ready", "status": s, "duration": f"{unhealthy_seconds}s"} for s in ("False", "Unknown")]
+    return {"apiVersion": "remediation.medik8s.io/v1alpha1", "kind": "NodeHealthCheck", "metadata": {"name": name},
+            "spec": {"selector": parse_selector(selector),
+                     "minHealthy": int(min_healthy) if min_healthy.isdigit() else min_healthy,
+                     "remediationTemplate": template, "unhealthyConditions": conditions}}
+
+
+def read_nhcs(context):
+    try:
+        return json.loads(kubectl("--context", context, "get", NHC, "-o", "json"))["items"]
+    except RuntimeError as e:
+        if ABSENT in str(e):
+            return None
+        raise
+
+
+def read_templates(context):
+    found = []
+    for kind in TEMPLATE_KINDS:
+        try:
+            items = json.loads(kubectl("--context", context, "get", kind, "-A", "-o", "json"))["items"]
+        except RuntimeError as e:
+            if ABSENT in str(e):
+                continue
+            raise
+        found += [{"apiVersion": t["apiVersion"], "kind": t["kind"], "name": t["metadata"]["name"],
+                   "namespace": t["metadata"]["namespace"]} for t in items]
+    return found
+
+
+def remediation_view(nhcs):
+    """The per-context Node remediation panel."""
+    if isinstance(nhcs, RuntimeError):
+        return {"installed": None, "error": str(nhcs), "nhcs": []}
+    if nhcs is None:
+        return {"installed": False, "error": None, "nhcs": []}
+    rows = []
+    for n in nhcs:
+        status, template = n.get("status") or {}, n["spec"].get("remediationTemplate") or {}
+        rows.append({"name": n["metadata"]["name"], "state": nhc_state(n), "phase": status.get("phase"),
+                     "healthy": status.get("healthyNodes"), "observed": status.get("observedNodes"),
+                     "unhealthy": [u["name"] for u in status.get("unhealthyNodes") or []],
+                     "selector": selector_text(n["spec"].get("selector") or {}), "min_healthy": n["spec"].get("minHealthy"),
+                     "template": f"{template.get('kind')}/{template.get('name')}" if template else None})
+    return {"installed": True, "error": None, "nhcs": rows}
+
+
 def own_pods(df):
     return {"matchLabels": {"app": df["metadata"]["name"]}}
 
@@ -211,6 +382,7 @@ HA_CHECKS = (
     Check("snapshots", "Durable snapshots", check_snapshots),
     Check("pull_policy", "Image pull policy", check_pull_policy, fix_pull_policy, True),
     Check("operator", "Operator replicas", check_operator),
+    Check("remediation", "Node remediation", check_remediation),
 )
 FIXES = tuple(c.id for c in HA_CHECKS if c.fix)
 
@@ -248,9 +420,16 @@ def attempt(read):
         return e
 
 
+def node_facts(n):
+    ready = next((c for c in n["status"].get("conditions", []) if c["type"] == "Ready"), {})
+    since = ready.get("lastTransitionTime")
+    return {"labels": n["metadata"].get("labels") or {}, "ready": ready.get("status") == "True",
+            "status": ready.get("status"), "since": since and datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp()}
+
+
 def read_nodes(context):
     items = json.loads(kubectl("--context", context, "get", "nodes", "-o", "json"))["items"]
-    return {n["metadata"]["name"]: {"labels": n["metadata"].get("labels") or {}, "ready": pod_ready(n)} for n in items}
+    return {n["metadata"]["name"]: node_facts(n) for n in items}
 
 
 def read_operator_replicas(context):
@@ -259,13 +438,13 @@ def read_operator_replicas(context):
     return next((int(r.split()[1]) for r in rows if r.startswith("dragonfly-operator")), None)
 
 
-def member(p):
+def member(p, down):
     meta = p["metadata"]
     return {"name": meta["name"], "uid": meta["uid"], "role": meta["labels"].get("role"), "ready": pod_ready(p),
-            "ip": p["status"].get("podIP"), "node": p["spec"].get("nodeName")}
+            "ip": p["status"].get("podIP"), "node": p["spec"].get("nodeName"), "node_down": down}
 
 
-def instances(scope):
+def instances(scope, nhcs=None):
     dragonflies = get(scope, "dragonflies")
     pods = {}  # (namespace, dragonfly name) -> [pod object]
     for p in get(scope, "pods", "-l", "app.kubernetes.io/name=dragonfly"):
@@ -276,7 +455,8 @@ def instances(scope):
     result = []
     for df in dragonflies:
         ns, name, spec = df["metadata"]["namespace"], df["metadata"]["name"], df["spec"]
-        members = sorted(map(member, pods.get((ns, name), [])), key=lambda p: p["name"])
+        members = sorted((member(p, node_down(p, nodes, nhcs, time.time())) for p in pods.get((ns, name), [])),
+                         key=lambda p: p["name"])
         ns_pdbs = pdbs if isinstance(pdbs, RuntimeError) else [b for b in pdbs if b["metadata"]["namespace"] == ns]
         service = (spec.get("serviceSpec") or {}).get("name") or name
         limit = ((spec.get("resources") or {}).get("limits") or {}).get("cpu")
@@ -287,7 +467,7 @@ def instances(scope):
             "master": next((p["name"] for p in members if p["role"] == "master"), None), "pods": members,
             "auth": (spec.get("authentication") or {}).get("passwordFromSecret"),
             "cpu_limit": limit and cpus(limit), "tiered_gb": tiered_gb(spec),
-            "ha": ha_report(Facts(df, pods.get((ns, name), []), nodes, ns_pdbs, operator)),
+            "ha": ha_report(Facts(df, pods.get((ns, name), []), nodes, ns_pdbs, operator, nhcs)),
         })
     return sorted(result, key=lambda i: (i["namespace"], i["name"]))
 

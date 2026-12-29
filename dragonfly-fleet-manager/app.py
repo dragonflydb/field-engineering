@@ -1435,8 +1435,10 @@ def scope_status(scope, servers):
     server = servers.get(scope["context"])
     url = urllib.parse.urlsplit(server or "")
     status = {**scope, "server": server, "link": link(url.hostname, url.port or 443) if url.hostname else None}
+    nhcs = k8s.attempt(lambda: k8s.read_nhcs(scope["context"]))
     try:
-        return {**status, "error": None, "instances": k8s.instances(scope)}
+        return {**status, "error": None, "instances": k8s.instances(scope, nhcs),
+                "remediation": k8s.remediation_view(nhcs)}
     except RuntimeError as e:
         return {**status, "error": str(e), "instances": []}
 
@@ -1551,7 +1553,8 @@ def pod_status(context, namespace, p):
     key = pod_key(context, namespace, p["name"])
     t = k8s_targets.get(key) or {"state": "connecting", "restarts": 0, "error": None}
     n = find_target(key) or {"host": key[0], "port": ADMIN_PORT, "runtime": "k8s", "addr": None}
-    return {**p, "key": key[0], "state": t["state"], "restarts": t["restarts"], "error": t["error"],
+    # a NotReady node is the root cause of any forward error
+    return {**p, "key": key[0], "state": t["state"], "restarts": t["restarts"], "error": p["node_down"] or t["error"],
             "metrics": node_metrics(n, METRICS)}
 
 
@@ -1670,6 +1673,60 @@ def api_k8s_change_apply():
     response.content_type = "application/json"
     try:
         output = apply_change(read_change(request.json or {}))
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    k8s_wake.set()
+    return json.dumps({"ok": True, "output": output})
+
+
+def read_nhc(data):
+    """Context and NodeHealthCheck object from the form."""
+    context = (data.get("context") or "").strip()
+    name = (data.get("name") or "").strip()
+    if not context:
+        raise ValueError("pick a kube context")
+    if len(name) > 63 or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", name):
+        raise ValueError("name must be lowercase letters, digits and '-', at most 63 characters")
+    template = data.get("template")
+    if not isinstance(template, dict) or set(template) != {"apiVersion", "kind", "name", "namespace"}:
+        raise ValueError("pick a remediation template")
+    min_healthy = str(data.get("min_healthy") or "").strip()
+    # the API server accepts 0%
+    if min_healthy in ("0", "0%"):
+        raise ValueError("Min healthy 0% lets remediation act on every selected node at once; use 1 or more")
+    unhealthy = read_number(data, "unhealthy_seconds", "Unhealthy for (s)", int)
+    if not unhealthy or unhealthy < 1:
+        raise ValueError("Unhealthy for (s) must be a whole number of seconds")
+    return context, k8s.nhc_manifest(name, str(data.get("selector") or ""), min_healthy,
+                                     template, unhealthy)
+
+
+@app.route("/api/k8s/nhc/templates", method="GET")
+def api_k8s_nhc_templates():
+    response.content_type = "application/json"
+    try:
+        return json.dumps({"ok": True, "templates": k8s.read_templates(request.query.get("context") or "")})
+    except RuntimeError as e:
+        return json.dumps({"ok": False, "templates": [], "error": str(e)})
+
+
+@app.route("/api/k8s/nhc/preview", method="POST")
+def api_k8s_nhc_preview():
+    response.content_type = "application/json"
+    try:
+        context, nhc = read_nhc(request.json or {})
+    except ValueError as e:
+        return json.dumps({"ok": False, "yaml": "", "error": str(e)})
+    result = k8s.preview(context, [nhc])
+    return json.dumps({"ok": not result["error"], **result})
+
+
+@app.route("/api/k8s/nhc/create", method="POST")
+def api_k8s_nhc_create():
+    response.content_type = "application/json"
+    try:
+        context, nhc = read_nhc(request.json or {})
+        output = k8s.create(context, [nhc])
     except (ValueError, RuntimeError) as e:
         return json.dumps({"ok": False, "error": str(e)})
     k8s_wake.set()
@@ -2685,6 +2742,10 @@ K8S_HTML = """<!DOCTYPE html>
   .metric-card-head a { margin-left: auto; color: #58a6ff; font-family: system-ui, sans-serif; font-size: 12px; text-decoration: none; }
   .pod-sub { color: #8b949e; font-size: 11px; font-family: monospace; margin: -4px 0 8px; }
   .ha-list { display: grid; grid-template-columns: max-content max-content 1fr max-content; gap: 4px 10px; align-items: center; margin-bottom: 12px; font-size: 12px; }
+  .nr { margin: 4px 0 8px; padding: 8px 10px; border: 1px solid #30363d; border-radius: 6px; font-size: 12px; color: #8b949e; }
+  .nr-head { display: flex; align-items: center; gap: 8px; color: #e6edf3; font-size: 13px; margin-bottom: 4px; }
+  .nr-head button { margin-left: auto; }
+  .nr a { color: #58a6ff; }
   .ha-list .detail { color: #8b949e; font-family: monospace; }
   .ha-pass { color: #3fb950; } .ha-warn { color: #d29922; } .ha-unknown { color: #8b949e; }
   .c-out { margin-top: 8px; background: #010409; border: 1px solid #30363d; border-radius: 6px; padding: 12px;
@@ -2748,6 +2809,27 @@ K8S_HTML = """<!DOCTYPE html>
     </div>
   </details>
   <div id="c-result" class="c-out" hidden></div>
+  <details id="n-create" style="margin-top:8px" ontoggle="if (this.open) nhcContext()">
+    <summary>＋ NodeHealthCheck</summary>
+    <div class="inner" id="n-form">
+      <div class="form-row">
+        <div class="field"><label>Context</label><select id="n-context" onchange="nhcContext()"></select></div>
+        <div class="field"><label>Name</label><input id="n-name" value="dragonfly-nodes" style="width:160px"></div>
+        <div class="field"><label>Node selector</label><input id="n-selector" title="kubectl style: k=v, k in (a,b), k, !k" style="width:340px"></div>
+        <div class="field"><label>Min healthy</label><input id="n-min" value="51%" title="Remediate only while at least this many selected nodes are healthy" style="width:60px"></div>
+        <div class="field"><label>Template</label><select id="n-template" title="Remediation templates found in the cluster"></select></div>
+        <div class="field"><label>Unhealthy for (s)</label><input id="n-seconds" value="300" title="How long Ready is False or Unknown before remediation" style="width:70px"></div>
+      </div>
+      <div style="margin-top:8px;font-size:11px;color:#8b949e">Selects nodes by label. The default lists the nodes running Dragonfly pods now, so add new nodes later or use a label.</div>
+      <div class="form-row" style="margin-top:8px">
+        <button class="btn" onclick="previewNhc()">Preview</button>
+        <button id="n-go" class="btn primary" disabled onclick="createNhc()" title="Preview the current values first">Create</button>
+      </div>
+      <div id="n-error" style="margin-top:8px;font-size:12px;color:#f85149;white-space:pre-wrap"></div>
+      <pre id="n-yaml" class="c-out" hidden></pre>
+    </div>
+  </details>
+  <div id="n-result" class="c-out" hidden></div>
 </div>
 """ + CRON_PRESETS + """<div id="scopes"><div class="section empty-state">Loading…</div></div>
 <div id="i-park" hidden><div id="i-panel">
@@ -2838,6 +2920,24 @@ function instanceRow(scope, i) {
     </div>${open ? `<div class="node-drawer">${haList(i.ha)}${pods}<div class="i-slot"></div></div>` : ''}`;
 }
 
+const NHC_BADGE = { active: 'ready', paused: 'busy', disabled: 'bad', silent: '' };
+const MEDIK8S = 'https://github.com/medik8s/node-healthcheck-operator';
+
+function remediationPanel(scope) {
+  const r = scope.remediation;
+  if (!r) return '';
+  const add = r.installed ? `<button class="btn" data-context="${escHtml(scope.context)}" onclick="openNhc(this.dataset.context)">＋ NodeHealthCheck</button>` : '';
+  const body = r.error ? `<div style="color:#f85149">${escHtml(r.error)}</div>`
+    : r.installed === false ? `medik8s is not installed in this cluster, so pods on a failed node stay stuck until the node is fenced or tainted node.kubernetes.io/out-of-service.
+      Node Health Check and a remediation operator such as Self Node Remediation install through OLM; Fleet Manager does not install them. <a href="${MEDIK8S}" target="_blank">medik8s docs ↗</a>`
+    : !r.nhcs.length ? 'No NodeHealthChecks. Pods on a failed node stay stuck until the node is fenced or tainted node.kubernetes.io/out-of-service.'
+    : r.nhcs.map(n => `<div><b style="color:#e6edf3">${escHtml(n.name)}</b>
+        <span class="badge ${NHC_BADGE[n.state]}">${escHtml(n.phase || 'no status')}</span>
+        ${n.observed == null ? '' : `${n.healthy}/${n.observed} nodes healthy · `}${escHtml(n.selector)} · min healthy ${escHtml(String(n.min_healthy ?? '–'))} · ${escHtml(n.template || 'no template')}
+        ${n.unhealthy.length ? `<span class="ha-warn"> · remediating ${escHtml(n.unhealthy.join(', '))}</span>` : ''}</div>`).join('');
+  return `<div class="nr"><div class="nr-head">Node remediation${add}</div>${body}</div>`;
+}
+
 function scopeSection(scope) {
   const label = `${scope.context} / ${scope.namespace === '*' ? 'all namespaces' : scope.namespace}`;
   const body = scope.error ? '' : scope.loading ? '<div class="empty-state">Loading…</div>' : scope.instances.length
@@ -2848,7 +2948,7 @@ function scopeSection(scope) {
       <span class="sub">${escHtml(scope.server || 'server unknown')}</span></h2>
       <button class="btn danger" data-context="${escHtml(scope.context)}" data-ns="${escHtml(scope.namespace)}"
         onclick="removeScope(this.dataset.context, this.dataset.ns)">Remove</button></div>
-    ${scope.error ? `<div class="scope-error">${escHtml(scope.error)}</div>` : ''}${body}
+    ${scope.error ? `<div class="scope-error">${escHtml(scope.error)}</div>` : ''}${body}${remediationPanel(scope)}
   </div>`;
 }
 
@@ -3004,7 +3104,7 @@ async function refresh() {
 async function loadContexts() {
   const d = await api('GET', '/api/k8s/contexts');
   if (!d.ok) { $('k-msg').textContent = d.error; return; }
-  $('k-context').innerHTML = $('c-context').innerHTML = d.contexts.map(c => `<option>${escHtml(c)}</option>`).join('');
+  $('k-context').innerHTML = $('c-context').innerHTML = $('n-context').innerHTML = d.contexts.map(c => `<option>${escHtml(c)}</option>`).join('');
   if (!d.contexts.length) $('k-msg').textContent = 'No contexts in your kubeconfig.';
 }
 
@@ -3057,6 +3157,68 @@ async function createInstance() {
 
 $('c-form').addEventListener('input', formChanged);
 $('c-form').addEventListener('change', formChanged);
+
+let nhcPreviewed = null;  // form JSON that last previewed cleanly
+
+function nhcForm() {
+  let template = null;
+  try { template = JSON.parse($('n-template').value); } catch (e) {}
+  return { context: $('n-context').value, name: $('n-name').value.trim(), selector: $('n-selector').value.trim(),
+    min_healthy: $('n-min').value.trim(), template, unhealthy_seconds: $('n-seconds').value.trim() };
+}
+
+function nhcChanged() {
+  $('n-go').disabled = nhcPreviewed !== JSON.stringify(nhcForm());
+}
+
+async function nhcContext() {
+  const context = $('n-context').value;
+  const hosts = [...new Set(lastData.filter(s => s.context === context)
+    .flatMap(s => s.instances.flatMap(i => i.pods.map(p => p.node))).filter(Boolean))].sort();
+  $('n-selector').value = hosts.length ? `kubernetes.io/hostname in (${hosts.join(',')})` : '';
+  $('n-template').innerHTML = '<option value="">Loading…</option>';
+  const d = await api('GET', '/api/k8s/nhc/templates?' + new URLSearchParams({ context }));
+  $('n-template').innerHTML = d.templates.length
+    ? d.templates.map(t => `<option value="${escHtml(JSON.stringify(t))}">${escHtml(`${t.kind} ${t.namespace}/${t.name}`)}</option>`).join('')
+    : '<option value="">No remediation templates found</option>';
+  $('n-error').textContent = d.ok ? (d.templates.length ? '' : 'No remediation templates found. Install Self Node Remediation or Fence Agents Remediation first.') : d.error;
+  nhcChanged();
+}
+
+function openNhc(context) {
+  $('n-context').value = context;
+  if ($('n-create').open) nhcContext();
+  else $('n-create').open = true;  // its toggle runs nhcContext
+  $('n-create').scrollIntoView({ block: 'start' });
+}
+
+async function previewNhc() {
+  const body = nhcForm();
+  $('n-result').hidden = true;
+  $('n-error').textContent = 'Validating against the cluster…';
+  const d = await api('POST', '/api/k8s/nhc/preview', body);
+  $('n-error').textContent = d.error || '';
+  $('n-yaml').textContent = d.yaml;
+  $('n-yaml').hidden = !d.yaml;
+  nhcPreviewed = d.ok ? JSON.stringify(body) : null;
+  nhcChanged();
+}
+
+async function createNhc() {
+  $('n-go').disabled = true;
+  const d = await api('POST', '/api/k8s/nhc/create', nhcForm());
+  nhcPreviewed = null;
+  if (!d.ok) { $('n-error').textContent = d.error; return; }
+  $('n-error').textContent = '';
+  $('n-yaml').hidden = true;
+  $('n-create').open = false;
+  $('n-result').textContent = d.output;
+  $('n-result').hidden = false;
+  refresh();
+}
+
+$('n-form').addEventListener('input', nhcChanged);
+$('n-form').addEventListener('change', nhcChanged);
 
 async function removeScope(context, namespace) {
   await api('POST', '/api/k8s/scopes/remove', { context, namespace });
