@@ -765,15 +765,24 @@ class Drill:
         self.new = self.downtime = self.lost = None
         self.next_resolve, self.cleanup_pending = 0, True
         self.old = io.master()  # (pod name, uid)
-        if self.old:
-            self.say(f"writing drill:{run}:* keys to master {self.old[0]}")
-        else:
+        if not self.old:
             self.fail("no ready master pod")
+        elif not (role := self.confirmed(self.old[0])):
+            self.fail(f"{self.old[0]} is labelled role=master but Dragonfly reports {self.last_role}; "
+                      "try again once the operator settles")
+        else:
+            self.say(f"writing drill:{run}:* keys to master {self.old[0]} ({role})")
 
     @property
     def done(self):
         # a drill that wrote nothing has nothing to clean
         return self.state == "cleaned" or (self.state == "failed" and not (self.cleanup_pending and self.sent))
+
+    def confirmed(self, pod):
+        """Dragonfly's own role text if it is master, else None."""
+        r = self.io.role(pod)
+        self.last_role = f"role:{r['role']}" if r else "no role (unreachable)"
+        return f"role:master, {r['replicas']} replicas" if r and r["role"] == "master" else None
 
     def say(self, line):
         self.log.append(f"{self.clock() - self.started:5.1f}s {line}")
@@ -798,8 +807,10 @@ class Drill:
         if self.state == "writing":
             self.write(self.old[0])
             if now - self.entered >= DRILL_WRITE_SECONDS:
+                if not (role := self.confirmed(self.old[0])):
+                    return self.fail(f"{self.old[0]} stopped being master during the drill ({self.last_role}); nothing deleted")
                 self.io.delete_pod(self.old[0])
-                self.enter("killed", f"deleted master pod {self.old[0]} after {len(self.acked)} acknowledged writes")
+                self.enter("killed", f"deleted master pod {self.old[0]} ({role}) after {len(self.acked)} acknowledged writes")
         elif self.state == "killed":
             if now - self.entered > DRILL_BUDGET:
                 return self.fail(f"no master elected within {DRILL_BUDGET} s")
@@ -822,6 +833,6 @@ class Drill:
                 self.cleanup_pending = False
                 return self.say(f"gave up cleaning; delete the drill:{self.run}:* keys by hand")
             m = self.io.master()
-            if m:
+            if m and self.confirmed(m[0]):
                 self.cleanup_pending = False
                 self.say(f"deleted {self.io.clean(m[0], f'drill:{self.run}:*')} leftover drill keys from {m[0]}")

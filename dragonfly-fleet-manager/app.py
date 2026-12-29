@@ -1815,6 +1815,13 @@ class DrillIO:
         except (redis.RedisError, OSError):
             return False
 
+    def role(self, pod):
+        try:
+            info = self.client(pod).info("replication")
+        except (redis.RedisError, OSError):
+            return None
+        return {"role": info.get("role"), "replicas": info.get("connected_slaves", 0)}
+
     def delete_pod(self, pod):
         k8s.kubectl("--context", self.context, "-n", self.namespace, "delete", "pod", pod, "--wait=false")
 
