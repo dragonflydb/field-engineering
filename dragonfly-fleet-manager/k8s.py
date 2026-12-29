@@ -337,6 +337,39 @@ def remediation_view(nhcs):
     return {"installed": True, "error": None, "nhcs": rows}
 
 
+NODE_DOWN_TAINTS = ("node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable")
+DEFAULT_EVICT, FAST_EVICT = 300, 30  # Kubernetes default; the fix and preset
+
+
+def evict_seconds(spec):
+    """Pod eviction delay after node failure, or None for the default."""
+    found = {t.get("key"): t.get("tolerationSeconds") for t in spec.get("tolerations") or []
+             if t.get("key") in NODE_DOWN_TAINTS and t.get("effect") == "NoExecute"}
+    return found.get(NODE_DOWN_TAINTS[0]) if len(found) == 2 and len(set(found.values())) == 1 else None
+
+
+def with_evict(spec, seconds):
+    """Tolerations with the node-down entries set, or removed for None."""
+    keep = [t for t in spec.get("tolerations") or [] if t.get("key") not in NODE_DOWN_TAINTS]
+    if seconds:
+        keep += [{"key": k, "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": seconds}
+                 for k in NODE_DOWN_TAINTS]
+    return keep
+
+
+def check_eviction(f):
+    s = evict_seconds(f.df["spec"])
+    if s and s <= 60:
+        return "pass", f"Pods on a failed node are evicted after {s}s"
+    return "warn", (f"Pods on a failed node are evicted after {s or DEFAULT_EVICT}s"
+                    f"{'' if s else ' (Kubernetes default)'}; a dead master fails over only then")
+
+
+def fix_eviction(df):
+    s = evict_seconds(df["spec"])
+    return None if s and s <= 60 else {"tolerations": with_evict(df["spec"], FAST_EVICT)}
+
+
 def own_pods(df):
     return {"matchLabels": {"app": df["metadata"]["name"]}}
 
@@ -383,6 +416,7 @@ HA_CHECKS = (
     Check("pull_policy", "Image pull policy", check_pull_policy, fix_pull_policy, True),
     Check("operator", "Operator replicas", check_operator),
     Check("remediation", "Node remediation", check_remediation),
+    Check("eviction", "Failed-node eviction", check_eviction, fix_eviction, True),
 )
 FIXES = tuple(c.id for c in HA_CHECKS if c.fix)
 
@@ -526,6 +560,8 @@ def manifest(spec, mask=False):
                 "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": f"{spec.snapshot_gb}Gi"}}}
     if spec.ha_preset:
         df.update(ha_fixes({"metadata": meta, "spec": df}, FIXES)[0])
+    if spec.evict_seconds:  # an explicit value wins over the preset
+        df["tolerations"] = with_evict({}, spec.evict_seconds)
     if spec.tiered_gb:
         df["tiering"] = {"persistentVolumeClaimSpec": {
             "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": f"{spec.tiered_gb}Gi"}}}}
@@ -582,7 +618,8 @@ def fields(df):
             "custom_image": current if current and not version else None,
             "cpus": cpus(limits["cpu"]) if "cpu" in limits else None,
             "memory_gb": gib(limits["memory"]) if "memory" in limits else None,
-            "snapshot_cron": (spec.get("snapshot") or {}).get("cron"), "tiered_gb": tiered_gb(spec)}
+            "snapshot_cron": (spec.get("snapshot") or {}).get("cron"), "tiered_gb": tiered_gb(spec),
+            "evict_seconds": evict_seconds(spec)}
 
 
 def spec_hash(df):
@@ -618,6 +655,10 @@ def change(current, spec):
         # null removes cron and keeps the volume spec
         df["snapshot"] = {"cron": spec.snapshot_cron}
         differs("snapshot cron", old["snapshot_cron"], spec.snapshot_cron, True)
+    if spec.evict_seconds != old["evict_seconds"]:
+        df["tolerations"] = with_evict(current["spec"], spec.evict_seconds)
+        differs("evict after (s)", old["evict_seconds"] or f"{DEFAULT_EVICT} (default)",
+                spec.evict_seconds or f"{DEFAULT_EVICT} (default)", True)
     fragment, rows = ha_fixes(current, spec.fixes)
     for row in rows:
         if row["field"] not in df:  # an edited field wins over its fix

@@ -1318,6 +1318,7 @@ class CreateSpec(NamedTuple):
     memory_gb: float | None
     password: str | None
     snapshot_cron: str | None
+    evict_seconds: int | None  # None keeps the Kubernetes default
     snapshot_gb: int | None
     tiered_gb: int | None
     pod_policy: Literal["OrderedReady", "Parallel"]
@@ -1374,8 +1375,12 @@ def read_sizing(data):
     cron = " ".join((data.get("snapshot_cron") or "").split())
     if cron and not re.fullmatch(CRON, cron):
         raise ValueError("Snapshot schedule needs 5 to 7 cron fields, e.g. 0 * * * *")
+    evict = read_number(data, "evict_seconds", "Evict after (s)", int)
+    # 0 would evict on any brief node blip
+    if evict is not None and not 10 <= evict <= 3600:
+        raise ValueError("Evict after (s) must be 10 to 3600 seconds; blank means the Kubernetes default of 300")
     return {"instances": instances, "version": version and "v" + version.lstrip("v"),
-            "cpus": cpus, "memory_gb": memory_gb, "snapshot_cron": cron or None}
+            "cpus": cpus, "memory_gb": memory_gb, "snapshot_cron": cron or None, "evict_seconds": evict}
 
 
 def read_create(data):
@@ -1403,6 +1408,7 @@ class ChangeSpec(NamedTuple):
     cpus: float | None
     memory_gb: float | None
     snapshot_cron: str | None
+    evict_seconds: int | None
     fixes: tuple  # HA check ids to fix
 
 
@@ -2787,7 +2793,7 @@ K8S_HTML = """<!DOCTYPE html>
         <div class="field"><label>Snapshot volume (GB)</label><input id="c-snap-gb" placeholder="none" title="A PersistentVolumeClaim per pod for snapshots" style="width:80px"></div>
       </div>
       <label style="display:block;margin-top:8px;font-size:13px"><input type="checkbox" id="c-ha" checked> HA preset:
-        at least 3 instances, spread over nodes and zones, replication readiness gate, IfNotPresent pulls</label>
+        at least 3 instances, spread over nodes and zones, replication readiness gate, IfNotPresent pulls, eviction after 30 s</label>
       <details style="margin-top:8px">
         <summary>Advanced</summary>
         <div class="inner"><div class="form-row">
@@ -2797,6 +2803,7 @@ K8S_HTML = """<!DOCTYPE html>
             <option>ClusterIP</option><option>LoadBalancer</option><option>NodePort</option></select></div>
           <div class="field"><label>Image pull policy</label><select id="c-pull" title="IfNotPresent uses images already on the nodes">
             <option>Always</option><option>IfNotPresent</option></select></div>
+          <div class="field"><label>Evict after (s)</label><input id="c-evict" placeholder="300 (default)" title="How long pods stay on a failed node before eviction; a dead master fails over only then" style="width:100px"></div>
         </div>
         <div style="margin-top:8px;font-size:11px;color:#8b949e">Pod start cannot be changed after creation.</div></div>
       </details>
@@ -2843,6 +2850,7 @@ K8S_HTML = """<!DOCTYPE html>
         <div class="field"><label>Memory (GB)</label><input id="e-mem" placeholder="no limit" title="Memory request and limit per pod; needs CPUs, 256MB per CPU from 80% of it" style="width:80px"></div>
         <div class="field"><label>SSD</label><span id="e-ssd" style="font-size:13px;padding:6px 0"></span></div>
         <div class="field"><label>Snapshot schedule</label><input id="e-cron" list="cron-presets" placeholder="none" title="Cron schedule for snapshots, e.g. 0 * * * * for hourly" style="width:110px"></div>
+        <div class="field"><label>Evict after (s)</label><input id="e-evict" placeholder="300 (default)" title="How long pods stay on a failed node before eviction; a dead master fails over only then" style="width:100px"></div>
         <div class="field"><label>Pod start</label><span id="e-policy" style="font-size:13px;padding:6px 0"></span></div>
       </div>
       <div id="e-custom" hidden style="margin-top:4px;font-size:11px;color:#8b949e;font-family:monospace"></div>
@@ -3010,6 +3018,7 @@ async function openEdit() {
   $('e-cpus').value = f.cpus ?? '';
   $('e-mem').value = f.memory_gb ?? '';
   $('e-cron').value = f.snapshot_cron ?? '';
+  $('e-evict').value = f.evict_seconds ?? '';
   $('e-policy').textContent = `${f.pod_policy} (fixed at creation)`;
   $('e-ssd').textContent = f.tiered_gb ? `${f.tiered_gb} GB (fixed at creation)` : 'none';
   edited = null;
@@ -3022,7 +3031,7 @@ async function openEdit() {
 function editForm() {
   return { ...target, spec_hash: specHash, instances: $('e-instances').value.trim(),
     version: $('e-version').value.trim(), cpus: $('e-cpus').value.trim(), memory_gb: $('e-mem').value.trim(),
-    snapshot_cron: $('e-cron').value.trim(), fixes };
+    snapshot_cron: $('e-cron').value.trim(), evict_seconds: $('e-evict').value.trim(), fixes };
 }
 
 let fixes = [], nextFixes = [];  // HA check ids for the edit preview
@@ -3119,7 +3128,7 @@ let previewed = null;  // form JSON that last previewed cleanly
 function createForm() {
   return { context: $('c-context').value, namespace: $('c-ns').value.trim(), name: $('c-name').value.trim(),
     instances: $('c-instances').value.trim(), version: $('c-version').value.trim(), cpus: $('c-cpus').value.trim(), memory_gb: $('c-mem').value.trim(),
-    tiered_gb: $('c-ssd').value.trim(), password: $('c-pw').value, snapshot_cron: $('c-cron').value.trim(), snapshot_gb: $('c-snap-gb').value.trim(),
+    tiered_gb: $('c-ssd').value.trim(), password: $('c-pw').value, snapshot_cron: $('c-cron').value.trim(), snapshot_gb: $('c-snap-gb').value.trim(), evict_seconds: $('c-evict').value.trim(),
     pod_policy: $('c-policy').value, service_type: $('c-service').value, pull_policy: $('c-pull').value,
     ha_preset: $('c-ha').checked };
 }
