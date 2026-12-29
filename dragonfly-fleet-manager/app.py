@@ -2934,7 +2934,7 @@ K8S_HTML = """<!DOCTYPE html>
     </div>
   </details>
   <div id="c-result" class="c-out" hidden></div>
-  <details id="n-create" style="margin-top:8px" ontoggle="if (this.open) nhcContext()">
+  <div id="n-home"><details id="n-create" style="margin-top:8px" ontoggle="if (this.open) nhcContext(); else placeNhc(null)">
     <summary>＋ NodeHealthCheck</summary>
     <div class="inner" id="n-form">
       <div class="form-row">
@@ -2954,7 +2954,7 @@ K8S_HTML = """<!DOCTYPE html>
       <pre id="n-yaml" class="c-out" hidden></pre>
     </div>
   </details>
-  <div id="n-result" class="c-out" hidden></div>
+  <div id="n-result" class="c-out" hidden></div></div>
 </div>
 """ + CRON_PRESETS + """<div id="scopes"><div class="section empty-state">Loading…</div></div>
 <div id="i-park" hidden><div id="i-panel">
@@ -3074,7 +3074,7 @@ function remediationPanel(scope) {
         <span class="badge ${NHC_BADGE[n.state]}">${escHtml(n.phase || 'no status')}</span>
         ${n.observed == null ? '' : `${n.healthy}/${n.observed} nodes healthy · `}${escHtml(n.selector)} · min healthy ${escHtml(String(n.min_healthy ?? '–'))} · ${escHtml(n.template || 'no template')}
         ${n.unhealthy.length ? `<span class="ha-warn"> · remediating ${escHtml(n.unhealthy.join(', '))}</span>` : ''}</div>`).join('');
-  return `<div class="nr"><div class="nr-head">Node remediation${add}</div>${body}</div>`;
+  return `<div class="nr"><div class="nr-head">Node remediation${add}</div>${body}<div class="nhc-slot" data-context="${escHtml(scope.context)}"></div></div>`;
 }
 
 function scopeSection(scope) {
@@ -3096,11 +3096,14 @@ function render() {
     : '<div class="section empty-state">No contexts watched yet. Add one above.</div>';
   const el = $('scopes');
   if (el.dataset.html === html) return;
-  // moving the panel keeps typed values and open sections
-  const panel = $('i-panel'), focused = panel.contains(document.activeElement) && document.activeElement;
+  // moving the panels keeps typed values and open sections
+  const panel = $('i-panel'), active = document.activeElement;
+  const focused = (panel.contains(active) || $('n-create').contains(active)) && active;
   $('i-park').append(panel);
+  $('n-home').append($('n-create'), $('n-result'));
   el.innerHTML = el.dataset.html = html;
   el.querySelector('.i-slot')?.append(panel);
+  placeNhc(nhcAt);
   const open = target && lastData.flatMap(s => s.context === target.context ? s.instances : [])
     .find(i => i.namespace === target.namespace && i.name === target.name);
   $('f-box').hidden = !(open && open.ready >= 2);
@@ -3362,11 +3365,20 @@ async function nhcContext() {
   nhcChanged();
 }
 
+let nhcAt = null;  // context whose panel holds the NHC form
+
+function placeNhc(context) {
+  nhcAt = context;
+  const slot = [...document.querySelectorAll('.nhc-slot')].find(s => s.dataset.context === context);
+  (slot || $('n-home')).append($('n-create'), $('n-result'));
+}
+
 function openNhc(context) {
   $('n-context').value = context;
+  placeNhc(context);
   if ($('n-create').open) nhcContext();
   else $('n-create').open = true;  // its toggle runs nhcContext
-  $('n-create').scrollIntoView({ block: 'start' });
+  $('n-create').scrollIntoView({ block: 'nearest' });
 }
 
 async function previewNhc() {
