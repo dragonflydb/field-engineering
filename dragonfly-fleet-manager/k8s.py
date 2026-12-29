@@ -67,7 +67,8 @@ class Check(NamedTuple):
     id: str
     label: str
     test: Callable  # Facts -> (status, detail)
-    fix: None = None
+    fix: Callable | None = None  # df -> spec fragment, or None when met
+    restarts: bool = False
 
 
 HOSTNAME, ZONE = "kubernetes.io/hostname", "topology.kubernetes.io/zone"
@@ -165,17 +166,68 @@ def check_operator(f):
     return ("pass", f"Operator replicas: {n}") if n >= 2 else ("warn", f"Operator replicas: {n}, needs 2 or more")
 
 
+def own_pods(df):
+    return {"matchLabels": {"app": df["metadata"]["name"]}}
+
+
+def fix_replicas(df):
+    return None if (df["spec"].get("replicas") or 1) >= 3 else {"replicas": 3}
+
+
+def fix_anti_affinity(df):
+    if spreads(df["spec"], HOSTNAME):
+        return None
+    affinity = df["spec"].get("affinity") or {}
+    anti = affinity.get("podAntiAffinity") or {}
+    preferred = anti.get("preferredDuringSchedulingIgnoredDuringExecution") or []
+    term = {"weight": 100, "podAffinityTerm": {"topologyKey": HOSTNAME, "labelSelector": own_pods(df)}}
+    return {"affinity": {**affinity, "podAntiAffinity": {
+        **anti, "preferredDuringSchedulingIgnoredDuringExecution": [*preferred, term]}}}
+
+
+def fix_zone_spread(df):
+    if spreads(df["spec"], ZONE):
+        return None
+    spread = {"maxSkew": 1, "topologyKey": ZONE, "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": own_pods(df)}
+    return {"topologySpreadConstraints": [*(df["spec"].get("topologySpreadConstraints") or []), spread]}
+
+
+def fix_readiness_gate(df):
+    return None if df["spec"].get("enableReplicationReadinessGate") else {"enableReplicationReadinessGate": True}
+
+
+def fix_pull_policy(df):
+    return {"imagePullPolicy": "IfNotPresent"} if df["spec"].get("imagePullPolicy") == "Always" else None
+
+
+# every fix but replicas changes the pod template
 HA_CHECKS = (
-    Check("replicas", "Replicas", check_replicas),
+    Check("replicas", "Replicas", check_replicas, fix_replicas),
     Check("distinct_nodes", "Pods on distinct nodes", check_distinct_nodes),
-    Check("anti_affinity", "Hostname anti-affinity", check_anti_affinity),
-    Check("zone_spread", "Zone spread", check_zone_spread),
-    Check("readiness_gate", "Replication readiness gate", check_readiness_gate),
+    Check("anti_affinity", "Hostname anti-affinity", check_anti_affinity, fix_anti_affinity, True),
+    Check("zone_spread", "Zone spread", check_zone_spread, fix_zone_spread, True),
+    Check("readiness_gate", "Replication readiness gate", check_readiness_gate, fix_readiness_gate, True),
     Check("pdb", "PodDisruptionBudget", check_pdb),
     Check("snapshots", "Durable snapshots", check_snapshots),
-    Check("pull_policy", "Image pull policy", check_pull_policy),
+    Check("pull_policy", "Image pull policy", check_pull_policy, fix_pull_policy, True),
     Check("operator", "Operator replicas", check_operator),
 )
+FIXES = tuple(c.id for c in HA_CHECKS if c.fix)
+
+
+def brief(value):
+    return json.dumps(value, separators=(",", ":")) if isinstance(value, (dict, list)) else value
+
+
+def ha_fixes(df, ids):
+    """Spec fragment and change rows for the chosen fixes."""
+    fragment, rows = {}, []
+    for c in HA_CHECKS:
+        part = c.id in ids and c.fix and c.fix(df)
+        for key, value in (part or {}).items():
+            fragment[key] = value
+            rows.append({"field": key, "old": brief(df["spec"].get(key)), "new": brief(value), "restarts": c.restarts})
+    return fragment, rows
 
 
 def ha_report(facts):
@@ -185,7 +237,7 @@ def ha_report(facts):
             status, detail = c.test(facts)
         except RuntimeError as e:
             status, detail = "unknown", str(e)
-        report.append({"id": c.id, "label": c.label, "status": status, "detail": detail})
+        report.append({"id": c.id, "label": c.label, "status": status, "detail": detail, "fixable": bool(c.fix)})
     return report
 
 
@@ -292,6 +344,8 @@ def manifest(spec, mask=False):
         if spec.snapshot_gb:
             df["snapshot"]["persistentVolumeClaimSpec"] = {
                 "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": f"{spec.snapshot_gb}Gi"}}}
+    if spec.ha_preset:
+        df.update(ha_fixes({"metadata": meta, "spec": df}, FIXES)[0])
     if spec.tiered_gb:
         df["tiering"] = {"persistentVolumeClaimSpec": {
             "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": f"{spec.tiered_gb}Gi"}}}}
@@ -384,6 +438,11 @@ def change(current, spec):
         # null removes cron and keeps the volume spec
         df["snapshot"] = {"cron": spec.snapshot_cron}
         differs("snapshot cron", old["snapshot_cron"], spec.snapshot_cron, True)
+    fragment, rows = ha_fixes(current, spec.fixes)
+    for row in rows:
+        if row["field"] not in df:  # an edited field wins over its fix
+            df[row["field"]] = fragment[row["field"]]
+            changes.append(row)
     # guards the window between this read and the patch
     return {"metadata": {"resourceVersion": current["metadata"]["resourceVersion"]}, "spec": df}, changes
 

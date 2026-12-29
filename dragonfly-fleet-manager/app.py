@@ -1323,6 +1323,7 @@ class CreateSpec(NamedTuple):
     pod_policy: Literal["OrderedReady", "Parallel"]
     service_type: Literal["ClusterIP", "LoadBalancer", "NodePort"]
     pull_policy: Literal["Always", "IfNotPresent"]
+    ha_preset: bool  # merge every HA fix into the spec
 
 
 def read_number(data, field, label, kind):
@@ -1388,7 +1389,8 @@ def read_create(data):
         tiered_gb=read_tiered_gb(data, sizing["memory_gb"]) or None,
         pod_policy=read_choice(data, "pod_policy", ("OrderedReady", "Parallel")),
         service_type=read_choice(data, "service_type", ("ClusterIP", "LoadBalancer", "NodePort")),
-        pull_policy=read_choice(data, "pull_policy", ("Always", "IfNotPresent")))
+        pull_policy=read_choice(data, "pull_policy", ("Always", "IfNotPresent")),
+        ha_preset=data.get("ha_preset") is True)
 
 
 class ChangeSpec(NamedTuple):
@@ -1401,6 +1403,7 @@ class ChangeSpec(NamedTuple):
     cpus: float | None
     memory_gb: float | None
     snapshot_cron: str | None
+    fixes: tuple  # HA check ids to fix
 
 
 def read_change(data):
@@ -1408,7 +1411,10 @@ def read_change(data):
     spec_hash = str(data.get("spec_hash") or "").strip()
     if not spec_hash:
         raise ValueError("missing spec_hash; reopen Edit")
-    return ChangeSpec(**read_instance(data), spec_hash=spec_hash, **read_sizing(data))
+    fixes = data.get("fixes") or []
+    if not isinstance(fixes, list) or not set(fixes) <= set(k8s.FIXES):
+        raise ValueError(f"fixes must be a list of: {', '.join(k8s.FIXES)}")
+    return ChangeSpec(**read_instance(data), spec_hash=spec_hash, **read_sizing(data), fixes=tuple(fixes))
 
 
 @app.route("/k8s")
@@ -2678,7 +2684,7 @@ K8S_HTML = """<!DOCTYPE html>
   .metric-cards { margin-top: 0; }
   .metric-card-head a { margin-left: auto; color: #58a6ff; font-family: system-ui, sans-serif; font-size: 12px; text-decoration: none; }
   .pod-sub { color: #8b949e; font-size: 11px; font-family: monospace; margin: -4px 0 8px; }
-  .ha-list { display: grid; grid-template-columns: max-content max-content 1fr; gap: 4px 10px; margin-bottom: 12px; font-size: 12px; }
+  .ha-list { display: grid; grid-template-columns: max-content max-content 1fr max-content; gap: 4px 10px; align-items: center; margin-bottom: 12px; font-size: 12px; }
   .ha-list .detail { color: #8b949e; font-family: monospace; }
   .ha-pass { color: #3fb950; } .ha-warn { color: #d29922; } .ha-unknown { color: #8b949e; }
   .c-out { margin-top: 8px; background: #010409; border: 1px solid #30363d; border-radius: 6px; padding: 12px;
@@ -2719,6 +2725,8 @@ K8S_HTML = """<!DOCTYPE html>
         <div class="field"><label>Snapshot schedule</label><input id="c-cron" list="cron-presets" placeholder="none" title="Cron schedule for snapshots, e.g. 0 * * * * for hourly" style="width:110px"></div>
         <div class="field"><label>Snapshot volume (GB)</label><input id="c-snap-gb" placeholder="none" title="A PersistentVolumeClaim per pod for snapshots" style="width:80px"></div>
       </div>
+      <label style="display:block;margin-top:8px;font-size:13px"><input type="checkbox" id="c-ha" checked> HA preset:
+        at least 3 instances, spread over nodes and zones, replication readiness gate, IfNotPresent pulls</label>
       <details style="margin-top:8px">
         <summary>Advanced</summary>
         <div class="inner"><div class="form-row">
@@ -2756,6 +2764,7 @@ K8S_HTML = """<!DOCTYPE html>
         <div class="field"><label>Pod start</label><span id="e-policy" style="font-size:13px;padding:6px 0"></span></div>
       </div>
       <div id="e-custom" hidden style="margin-top:4px;font-size:11px;color:#8b949e;font-family:monospace"></div>
+      <div id="e-fixes" hidden style="margin-top:8px;font-size:12px"></div>
       <div class="form-row" style="margin-top:8px">
         <button class="btn" onclick="previewEdit()">Preview</button>
         <button id="e-go" class="btn primary" disabled onclick="applyEdit()" title="Preview the current values first">Apply</button>
@@ -2803,8 +2812,11 @@ function haBadge(ha) {
 }
 
 function haList(ha) {
+  const fixable = ha.filter(c => c.fixable && c.status === 'warn').map(c => c.id);
+  const fix = ids => `<button class="btn" onclick='fixChecks(${JSON.stringify(ids)})'>${ids.length > 1 ? 'Fix all' : 'Fix'}</button>`;
   return `<div class="ha-list">${ha.map(c => `<span class="ha-${c.status}">${HA_MARK[c.status]}</span>
-    <span>${escHtml(c.label)}</span><span class="detail">${escHtml(c.detail)}</span>`).join('')}</div>`;
+    <span>${escHtml(c.label)}</span><span class="detail">${escHtml(c.detail)}</span>
+    <span>${fixable.includes(c.id) ? fix([c.id]) : ''}</span>`).join('')}</div>${fixable.length > 1 ? `<div style="margin:-4px 0 12px">${fix(fixable)}</div>` : ''}`;
 }
 
 function instanceRow(scope, i) {
@@ -2901,13 +2913,29 @@ async function openEdit() {
   $('e-policy').textContent = `${f.pod_policy} (fixed at creation)`;
   $('e-ssd').textContent = f.tiered_gb ? `${f.tiered_gb} GB (fixed at creation)` : 'none';
   edited = null;
+  [fixes, nextFixes] = [nextFixes, []];
+  showFixes();
   editChanged();
+  if (fixes.length) previewEdit();
 }
 
 function editForm() {
   return { ...target, spec_hash: specHash, instances: $('e-instances').value.trim(),
     version: $('e-version').value.trim(), cpus: $('e-cpus').value.trim(), memory_gb: $('e-mem').value.trim(),
-    snapshot_cron: $('e-cron').value.trim() };
+    snapshot_cron: $('e-cron').value.trim(), fixes };
+}
+
+let fixes = [], nextFixes = [];  // HA check ids for the edit preview
+
+function showFixes() {
+  $('e-fixes').hidden = !fixes.length;
+  $('e-fixes').innerHTML = `HA fixes: ${escHtml(fixes.join(', '))} <a href="#" onclick="fixes = []; showFixes(); editChanged(); return false">clear</a>`;
+}
+
+async function fixChecks(ids) {
+  nextFixes = ids;
+  if ($('e-box').open) await openEdit();
+  else $('e-box').open = true;  // its toggle runs openEdit
 }
 
 function editChanged() {
@@ -2926,7 +2954,7 @@ async function previewEdit() {
   $('e-error').textContent = d.error || '';
   const none = v => v ?? 'none';
   $('e-changes').innerHTML = !d.ok ? '' : d.changes.length
-    ? d.changes.map(c => `<div>${escHtml(c.field)}: ${escHtml(none(c.old))} → ${escHtml(none(c.new))}</div>`).join('')
+    ? d.changes.map(c => `<div>${escHtml(c.field)}: ${escHtml(none(c.old))} → ${escHtml(none(c.new))}${c.restarts ? ' <span class="ha-warn">(restarts pods)</span>' : ''}</div>`).join('')
       + (d.changes.some(c => c.restarts) ? `<div class="note">${RESTART_NOTE}</div>` : '')
     : 'Nothing to change';
   $('e-changes').hidden = !d.ok;
@@ -2992,7 +3020,8 @@ function createForm() {
   return { context: $('c-context').value, namespace: $('c-ns').value.trim(), name: $('c-name').value.trim(),
     instances: $('c-instances').value.trim(), version: $('c-version').value.trim(), cpus: $('c-cpus').value.trim(), memory_gb: $('c-mem').value.trim(),
     tiered_gb: $('c-ssd').value.trim(), password: $('c-pw').value, snapshot_cron: $('c-cron').value.trim(), snapshot_gb: $('c-snap-gb').value.trim(),
-    pod_policy: $('c-policy').value, service_type: $('c-service').value, pull_policy: $('c-pull').value };
+    pod_policy: $('c-policy').value, service_type: $('c-service').value, pull_policy: $('c-pull').value,
+    ha_preset: $('c-ha').checked };
 }
 
 function formChanged() {
