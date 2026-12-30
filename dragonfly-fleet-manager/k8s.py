@@ -480,7 +480,9 @@ def attempt(read):
 def node_facts(n):
     ready = next((c for c in n["status"].get("conditions", []) if c["type"] == "Ready"), {})
     since = ready.get("lastTransitionTime")
+    addresses = {a["type"]: a["address"] for a in n["status"].get("addresses", [])}
     return {"labels": n["metadata"].get("labels") or {}, "ready": ready.get("status") == "True",
+            "address": addresses.get("ExternalIP") or addresses.get("InternalIP"),
             "status": ready.get("status"), "since": since and datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp()}
 
 
@@ -501,6 +503,18 @@ def member(p, down):
             "ip": p["status"].get("podIP"), "node": p["spec"].get("nodeName"), "node_down": down}
 
 
+def external(service, nodes):
+    """Addresses outside the cluster that reach the Service's 6379, best first."""
+    if not service or isinstance(nodes, RuntimeError):
+        return []
+    port = next((p for p in service["spec"].get("ports", []) if p.get("port") == 6379), {})
+    balancers = [f"{i.get('ip') or i.get('hostname')}:6379"
+                 for i in (service.get("status", {}).get("loadBalancer", {}).get("ingress") or [])]
+    node_ports = [f"{n['address']}:{port['nodePort']}" for n in nodes.values()
+                  if port.get("nodePort") and n["ready"] and n.get("address")]
+    return balancers + sorted(node_ports)
+
+
 def instances(scope, nhcs=None):
     dragonflies = get(scope, "dragonflies")
     pods = {}  # (namespace, dragonfly name) -> [pod object]
@@ -509,6 +523,7 @@ def instances(scope, nhcs=None):
     nodes = attempt(lambda: read_nodes(scope["context"]))
     pdbs = attempt(lambda: get(scope, "poddisruptionbudgets"))
     operator = attempt(lambda: read_operator_replicas(scope["context"]))
+    services = attempt(lambda: {(s["metadata"]["namespace"], s["metadata"]["name"]): s for s in get(scope, "services")})
     result = []
     for df in dragonflies:
         ns, name, spec = df["metadata"]["namespace"], df["metadata"]["name"], df["spec"]
@@ -521,6 +536,8 @@ def instances(scope, nhcs=None):
             "namespace": ns, "name": name, "phase": df.get("status", {}).get("phase"),
             "replicas": spec.get("replicas"), "ready": sum(p["ready"] for p in members),
             "image": spec.get("image"), "service": f"{service}.{ns}.svc.cluster.local:6379",
+            "service_type": (spec.get("serviceSpec") or {}).get("type") or "ClusterIP",
+            "external": [] if isinstance(services, RuntimeError) else external(services.get((ns, service)), nodes),
             "master": next((p["name"] for p in members if p["role"] == "master"), None), "pods": members,
             "auth": (spec.get("authentication") or {}).get("passwordFromSecret"),
             "cpu_limit": limit and cpus(limit), "tiered_gb": tiered_gb(spec),
@@ -642,7 +659,8 @@ def fields(df):
             "cpus": cpus(limits["cpu"]) if "cpu" in limits else None,
             "memory_gb": gib(limits["memory"]) if "memory" in limits else None,
             "snapshot_cron": (spec.get("snapshot") or {}).get("cron"), "tiered_gb": tiered_gb(spec),
-            "evict_seconds": evict_seconds(spec)}
+            "evict_seconds": evict_seconds(spec),
+            "service_type": (spec.get("serviceSpec") or {}).get("type") or "ClusterIP"}
 
 
 def spec_hash(df):
@@ -682,6 +700,9 @@ def change(current, spec):
         df["tolerations"] = with_evict(current["spec"], spec.evict_seconds)
         differs("evict after (s)", old["evict_seconds"] or f"{DEFAULT_EVICT} (default)",
                 spec.evict_seconds or f"{DEFAULT_EVICT} (default)", True)
+    if spec.service_type != old["service_type"]:
+        df["serviceSpec"] = {"type": spec.service_type}
+        differs("service type", old["service_type"], spec.service_type, False)
     fragment, rows = ha_fixes(current, spec.fixes)
     for row in rows:
         if row["field"] not in df:  # an edited field wins over its fix

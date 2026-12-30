@@ -485,6 +485,7 @@ def replication(n):
 def replication_map(key):
     """Replication tree from key's topmost upstream down, built from the latest poll."""
     up = {k: (i["master_host"], int(i["master_port"])) for k, i in last_info.items() if i["role"] != "master"}
+    instances = {a: label for label, i in k8s_upstreams().items() for a in i["external"]}
     root, seen = key, {key}
     while root in up and up[root] not in seen:
         root = up[root]
@@ -494,6 +495,7 @@ def replication_map(key):
         info = last_info.get(k) or {}
         kids = sorted(c for c, u in up.items() if u == k and c not in path)
         return {"id": f"{k[0]}:{k[1]}", "here": k == key, "polled": bool(info), "role": info.get("role"),
+                "instance": instances.get(f"{k[0]}:{k[1]}"),
                 "link": info.get("master_link_status"),
                 "unlisted": max(info.get("connected_slaves", 0) - len(kids), 0),
                 "children": [branch(c, path | {c}) for c in kids]}
@@ -1217,6 +1219,8 @@ def api_replication_start():
     response.content_type = "application/json"
     data = request.json or {}
     n = find_node((data.get("host", "").strip(), int(data.get("port", 0))))
+    if n and data.get("upstream_instance"):
+        return replicate_from_instance(n, data["upstream_instance"], data.get("upstream_address", "").strip())
     up = find_node((data.get("upstream_host", "").strip(), int(data.get("upstream_port", 0))))
     if not n or not up:
         return json.dumps({"ok": False, "error": "pick a replica and an upstream from the node list"})
@@ -1228,6 +1232,34 @@ def api_replication_start():
     try:
         r = connect(*node_key(n), 30)
         r.config_set("masterauth", up.get("password", ""))
+        r.execute_command("REPLICAOF", up_host, int(up_port))
+        return json.dumps({"ok": True})
+    except Exception as e:
+        return json.dumps({"ok": False, "error": str(e)})
+
+
+def k8s_upstreams():
+    """Watched instances by label, for the Replicate form and the replication map."""
+    return {instance_label(s["context"], i): {"context": s["context"], **i}
+            for s in k8s_view for i in s["instances"]}
+
+
+def replicate_from_instance(n, label, address):
+    i = k8s_upstreams().get(label)
+    if not i:
+        return json.dumps({"ok": False, "error": f"{label} is not a watched Kubernetes instance"})
+    address = address or (i["external"] or [""])[0]
+    if not address:
+        return json.dumps({"ok": False, "error": f"{label} has a {i['service_type']} Service, which nothing outside "
+                                                 "the cluster can reach: set its Service type to NodePort or "
+                                                 "LoadBalancer in Edit, or enter an address"})
+    secret, error = password(i["context"], i["namespace"], i["auth"])
+    if error:
+        return json.dumps({"ok": False, "error": error})
+    up_host, _, up_port = address.rpartition(":")
+    try:
+        r = connect(*node_key(n), 30)
+        r.config_set("masterauth", secret or "")
         r.execute_command("REPLICAOF", up_host, int(up_port))
         return json.dumps({"ok": True})
     except Exception as e:
@@ -1455,6 +1487,7 @@ class ChangeSpec(NamedTuple):
     memory_gb: float | None
     snapshot_cron: str | None
     evict_seconds: int | None
+    service_type: Literal["ClusterIP", "LoadBalancer", "NodePort"]
     fixes: tuple  # HA check ids to fix
 
 
@@ -1466,7 +1499,8 @@ def read_change(data):
     fixes = data.get("fixes") or []
     if not isinstance(fixes, list) or not set(fixes) <= set(k8s.FIXES):
         raise ValueError(f"fixes must be a list of: {', '.join(k8s.FIXES)}")
-    return ChangeSpec(**read_instance(data), spec_hash=spec_hash, **read_sizing(data), fixes=tuple(fixes))
+    return ChangeSpec(**read_instance(data), spec_hash=spec_hash, **read_sizing(data), fixes=tuple(fixes),
+                      service_type=read_choice(data, "service_type", ("ClusterIP", "LoadBalancer", "NodePort")))
 
 
 @app.route("/k8s")
@@ -2277,9 +2311,11 @@ function mapHtml(t) {
     return `<div class="empty-state">${t.polled ? 'No upstream and no replicas.' : 'No replication data: the node is down or has not been polled yet.'}</div>`;
   const box = t => {
     const cls = ['rnode', t.here && 'here', t.link && t.link !== 'up' && 'warn', !t.polled && 'off'].filter(Boolean).join(' ');
-    const role = !t.polled ? 'not polled' : t.role === 'master' ? 'master' : `replica · link ${t.link}`;
+    const role = t.instance ? `Kubernetes ${t.instance}` : !t.polled ? 'not polled'
+      : t.role === 'master' ? 'master' : `replica · link ${t.link}`;
     const label = `<b>${escHtml(t.id)}</b><span>${escHtml(role)}</span>`;
     const at = t.id.lastIndexOf(':');
+    if (t.instance) return `<a class="${cls}" href="/k8s">${label}</a>`;
     return t.polled && !t.here
       ? `<a class="${cls}" href="/node/${encodeURIComponent(t.id.slice(0, at))}/${t.id.slice(at + 1)}">${label}</a>`
       : `<div class="${cls}">${label}</div>`;
@@ -2397,7 +2433,7 @@ OTHER_HTML = """<!DOCTYPE html>
       <div id="drawer-actions"></div>
       <div id="drawer-repl">
         <div class="form-row">
-          <div class="field fw"><label>Replicate from</label><select id="rp-upstream" class="node-select"></select></div>
+          <div class="field fw"><label>Replicate from</label><select id="rp-upstream" class="node-select" onchange="upstreamChanged()"></select></div>
           <div class="field fw"><label>Upstream address as the replica sees it</label><input id="rp-addr" placeholder="default: its address in the node list"></div>
           <button class="btn primary" onclick="replicate()">Replicate</button>
         </div>
@@ -2582,7 +2618,7 @@ function nodeRow(n) {
 }
 
 async function refreshNodes() {
-  const data = await api('GET', '/api/nodes');
+  const [data] = await Promise.all([api('GET', '/api/nodes'), loadK8sUpstreams()]);
   nodesByKey = Object.fromEntries(data.map(n => [`${n.host}:${n.port}`, n]));
   if (!data.length && !addNodeOpened) addNodeOpened = $('add-node').open = true;
   const html = data.length ? data.map(nodeRow).join('') : '<div class="empty-state">No nodes yet.</div>';
@@ -2651,7 +2687,8 @@ function fillSelect(s, addrs) {
 
 function fillNodeSelects(data) {
   const addr = n => `${n.host}:${n.port}`;
-  fillSelect($('rp-upstream'), data.map(addr).filter(a => a !== openKey));
+  fillSelect($('rp-upstream'), [...data.map(addr).filter(a => a !== openKey), ...Object.keys(k8sUpstreams).map(l => K8S + l)]);
+  upstreamChanged();
   const cluster = data.filter(n => n.cluster).map(addr);
   document.querySelectorAll('.cluster-select').forEach(s => {
     if (fillSelect(s, cluster) && s.id === 'at-new' && s.value === $('at-target').value)
@@ -2664,13 +2701,32 @@ function splitAddr(a) {
   return [a.slice(0, i), parseInt(a.slice(i + 1))];
 }
 
+const K8S = 'Kubernetes: ';
+let k8sUpstreams = {};  // instance label -> its external Service addresses
+
+async function loadK8sUpstreams() {
+  const d = await api('GET', '/api/k8s');
+  k8sUpstreams = Object.fromEntries((d.scopes || []).flatMap(s => s.instances.map(i =>
+    [`${s.context} / ${i.namespace}/${i.name}`, i.external || []])));
+}
+
+function upstreamChanged() {
+  const v = $('rp-upstream').value || '';
+  const ext = v.startsWith(K8S) ? k8sUpstreams[v.slice(K8S.length)] || [] : null;
+  $('rp-addr').placeholder = !ext ? 'default: its address in the node list'
+    : ext.length ? `default: ${ext[0]}` : 'its Service is ClusterIP: set NodePort or LoadBalancer in Edit';
+}
+
 async function replicate() {
   const [host, port] = splitAddr(openKey);
-  const [upstream_host, upstream_port] = splitAddr($('rp-upstream').value);
+  const v = $('rp-upstream').value;
   const upstream_address = $('rp-addr').value.trim();
-  if (!confirm(`Make ${host}:${port} a replica of ${upstream_host}:${upstream_port}? Its current data will be replaced.`)) return;
-  log(`Replicating ${host}:${port} from ${upstream_address || upstream_host + ':' + upstream_port}…`);
-  const d = await api('POST', '/api/replication/start', { host, port, upstream_host, upstream_port, upstream_address });
+  const instance = v.startsWith(K8S) ? v.slice(K8S.length) : null;
+  const [upstream_host, upstream_port] = instance ? [null, null] : splitAddr(v);
+  if (!confirm(`Make ${host}:${port} a replica of ${instance || v}? Its current data will be replaced.`)) return;
+  log(`Replicating ${host}:${port} from ${upstream_address || v}…`);
+  const d = await api('POST', '/api/replication/start',
+    { host, port, upstream_host, upstream_port, upstream_address, upstream_instance: instance });
   log(d.ok ? `${host}:${port} is now replicating.` : `Failed: ${d.error}`, d.ok);
   refreshNodes();
 }
@@ -3160,6 +3216,8 @@ K8S_HTML = """<!DOCTYPE html>
         <div class="field"><label>SSD</label><span id="e-ssd" style="font-size:13px;padding:6px 0"></span></div>
         <div class="field"><label>Snapshot schedule</label><input id="e-cron" list="cron-presets" placeholder="none" title="Cron schedule for snapshots, e.g. 0 * * * * for hourly" style="width:110px"></div>
         <div class="field"><label>Evict after (s)</label><input id="e-evict" placeholder="300 (default)" title="How long pods stay on a failed node before eviction; a dead master fails over only then" style="width:100px"></div>
+        <div class="field"><label>Service type</label><select id="e-service" title="NodePort or LoadBalancer lets nodes outside the cluster replicate from it">
+          <option>ClusterIP</option><option>LoadBalancer</option><option>NodePort</option></select></div>
         <div class="field"><label>Pod start</label><span id="e-policy" style="font-size:13px;padding:6px 0"></span></div>
       </div>
       <div id="e-custom" hidden style="margin-top:4px;font-size:11px;color:#8b949e;font-family:monospace"></div>
@@ -3246,7 +3304,7 @@ function instanceRow(scope, i) {
       <span class="badge ${PHASE_BADGE[i.phase] || ''}">${escHtml(i.phase || 'no status')}</span>
       <span class="badge">${i.ready}/${i.replicas ?? '?'} pods ready · 1 master + ${replicas} replica${replicas === 1 ? '' : 's'}</span>
       ${haBadge(i.ha)}
-      <span class="sub" style="flex-basis:100%">${escHtml(tag)} · ${escHtml(i.service)}</span>
+      <span class="sub" style="flex-basis:100%">${escHtml(tag)} · ${escHtml(i.service)}${i.external.length ? ` · outside: ${escHtml(i.external[0])}` : ''}</span>
     </div>${open ? `<div class="node-drawer">${haList(i.ha)}${pods}<div class="i-slot"></div></div>` : ''}`;
 }
 
@@ -3384,6 +3442,7 @@ async function openEdit() {
   $('e-mem').value = f.memory_gb ?? '';
   $('e-cron').value = f.snapshot_cron ?? '';
   $('e-evict').value = f.evict_seconds ?? '';
+  $('e-service').value = f.service_type;
   $('e-policy').textContent = `${f.pod_policy} (fixed at creation)`;
   $('e-ssd').textContent = f.tiered_gb ? `${f.tiered_gb} GB (fixed at creation)` : 'none';
   edited = null;
@@ -3396,7 +3455,8 @@ async function openEdit() {
 function editForm() {
   return { ...target, spec_hash: specHash, instances: $('e-instances').value.trim(),
     version: $('e-version').value.trim(), cpus: $('e-cpus').value.trim(), memory_gb: $('e-mem').value.trim(),
-    snapshot_cron: $('e-cron').value.trim(), evict_seconds: $('e-evict').value.trim(), fixes };
+    snapshot_cron: $('e-cron').value.trim(), evict_seconds: $('e-evict').value.trim(),
+    service_type: $('e-service').value, fixes };
 }
 
 let fixes = [], nextFixes = [];  // HA check ids for the edit preview
