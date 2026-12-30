@@ -97,6 +97,8 @@ Click a node in the node list to open its drawer. The drawer shows the node's `I
 
 The replica connects to its upstream itself, using the upstream's address from the node list. If that address only works from this machine (for example `localhost` when the replica runs in a container or on another VM), enter the address the replica can reach in "Upstream address as the replica sees it".
 
+When a VM restarts with a new IP, use "Change host address" on the Other page. It moves every node on the old address to the new one, then offers to repoint the replicas that followed the old address (each does a full resync). The app records each replica's upstream in `nodes.json`, so it still finds a replica that was down at the time, or that restarted and came back as a master (Dragonfly does not keep `REPLICAOF` across a restart). Promote clears the record.
+
 Each node in the node list shows its role: "replica of host:port", or "master · N replicas" for a master with replicas. A node's detail page includes a "Replication lag" tile and a "Replication" panel, both read from `INFO REPLICATION`:
 - On a replica: the upstream, link status, seconds since last contact with the upstream, whether a full sync is in progress, the replication offset, replicated writes/sec, when the offset last moved, and reconnects (partial syncs / attempts). The lag tile charts the seconds since last contact, and the "Replication offset" and "Replicated writes/sec" tiles chart the offset and its rate.
 - On a master: each connected replica with its state and lag. The lag tile charts the largest lag.

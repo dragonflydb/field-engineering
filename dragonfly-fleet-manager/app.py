@@ -42,6 +42,7 @@ app = Bottle()
 # Container and ssh nodes may carry tiered_gb (tiered-storage SSD).
 # Any node may carry a password (sent as AUTH, and as masterauth to its replicas) and, when started by
 # this UI, cascading (lets other nodes replicate from it while it is itself a replica).
+# A replica carries upstream, the host:port it was last seen following, kept until promoted.
 processes = {}  # (host, port) -> {proc, pid}
 jobs = {}  # id -> {log: [str], done: bool, ok: bool}, for long-running remote installs
 alive = {}  # (host, port) -> bool, refreshed in the background by poll_nodes()
@@ -443,16 +444,22 @@ def poll_nodes():
                 t0, prev = previous.get(k, (now, None))
                 history.setdefault(k, deque(maxlen=HISTORY_LEN)).append(sample(info, prev, now - t0))
             last_info = {k: info for k, info in infos.items() if info is not None}
-            learned = [n for n in nodes if node_key(n) in last_info
-                       and n.get("threads") != last_info[node_key(n)].get("thread_count")]
-            for n in learned:
-                n["threads"] = last_info[node_key(n)]["thread_count"]
-            if learned:
+            if any([learn(n, last_info[node_key(n)]) for n in nodes if node_key(n) in last_info]):
                 save_nodes(nodes)
             pod_threads.update({k: last_info[k]["thread_count"] for k in k8s_targets if k in last_info})
             auto_prune()
             previous = {k: (now, info) for k, info in last_info.items()}
             time.sleep(POLL_SECONDS)
+
+
+def learn(n, info):
+    """Keep threads and upstream from INFO; True if n changed."""
+    seen = {"threads": info.get("thread_count")}
+    if info["role"] != "master":
+        seen["upstream"] = f"{info['master_host']}:{info['master_port']}"
+    changed = {k: v for k, v in seen.items() if n.get(k) != v}
+    n.update(changed)
+    return bool(changed)
 
 
 def is_alive(n):
@@ -710,9 +717,12 @@ def api_readdress_host():
     clash = [f"{new}:{n['port']}" for n in moving if find_node((new, int(n["port"])))]
     if clash:
         return json.dumps({"ok": False, "error": f"already listed: {', '.join(clash)}"})
-    # replicas still dialing the old address
-    stranded = [{"host": new if k[0] == old else k[0], "port": k[1], "upstream_port": info["master_port"]}
-                for k, info in last_info.items() if info.get("master_host") == old]
+    # replicas following the old address, live or remembered (restarts drop REPLICAOF)
+    following = {k: info["master_port"] for k, info in last_info.items() if info.get("master_host") == old}
+    following.update({node_key(n): int(n["upstream"].rpartition(":")[2]) for n in nodes
+                      if n.get("upstream", "").rpartition(":")[0] == old and node_key(n) not in following})
+    stranded = [{"host": new if k[0] == old else k[0], "port": k[1], "upstream_port": port}
+                for k, port in following.items()]
     for n in moving:
         if node_key(n) in processes:
             processes[(new, int(n["port"]))] = processes.pop(node_key(n))
@@ -1205,6 +1215,8 @@ def api_replication_promote():
         return json.dumps({"ok": False, "error": "not in the node list"})
     try:
         connect(*node_key(n), 5).execute_command("REPLICAOF", "NO", "ONE")
+        n.pop("upstream", None)
+        save_nodes(nodes)
         return json.dumps({"ok": True})
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
