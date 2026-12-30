@@ -174,7 +174,7 @@ TEMPLATE_KINDS = ("selfnoderemediationtemplates.self-node-remediation.medik8s.io
                   "machinedeletionremediationtemplates.machine-deletion-remediation.medik8s.io")
 ABSENT = "doesn't have a resource type"
 NHC_STATES = {"Enabled": "active", "Remediating": "active", "Paused": "paused", "Disabled": "disabled"}
-STATE_TEXT = {"paused": "is paused", "disabled": "is disabled", "silent": "reports no status (operator not running?)"}
+STATE_TEXT = {"paused": "is paused", "disabled": "is disabled", "silent": "is not running (no Node Health Check operator)"}
 STUCK = "the pod stays stuck until the node is fenced or tainted node.kubernetes.io/out-of-service"
 
 

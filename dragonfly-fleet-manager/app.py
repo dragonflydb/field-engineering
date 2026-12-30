@@ -3308,7 +3308,7 @@ function instanceRow(scope, i) {
     </div>${open ? `<div class="node-drawer">${haList(i.ha)}${pods}<div class="i-slot"></div></div>` : ''}`;
 }
 
-const NHC_BADGE = { active: 'ready', paused: 'busy', disabled: 'bad', silent: '' };
+const NHC_BADGE = { active: 'ready', paused: 'busy', disabled: 'bad', silent: 'busy' };
 const MEDIK8S = 'https://github.com/medik8s/node-healthcheck-operator';
 
 function remediationPanel(scope) {
@@ -3320,9 +3320,10 @@ function remediationPanel(scope) {
       Node Health Check and a remediation operator such as Self Node Remediation install through OLM; Fleet Manager does not install them. <a href="${MEDIK8S}" target="_blank">medik8s docs ↗</a>`
     : !r.nhcs.length ? 'No NodeHealthChecks. Pods on a failed node stay stuck until the node is fenced or tainted node.kubernetes.io/out-of-service.'
     : r.nhcs.map(n => `<div class="nhc-row"><div><b style="color:#e6edf3">${escHtml(n.name)}</b>
-        <span class="badge ${NHC_BADGE[n.state]}">${escHtml(n.phase || 'no status')}</span>
+        <span class="badge ${NHC_BADGE[n.state]}">${escHtml(n.phase || 'not running')}</span>
         ${n.observed == null ? '' : `${n.healthy}/${n.observed} nodes healthy · `}${escHtml(n.selector)} · min healthy ${escHtml(String(n.min_healthy ?? '–'))} · ${escHtml(n.template || 'no template')}
-        ${n.unhealthy.length ? `<span class="ha-warn"> · remediating ${escHtml(n.unhealthy.join(', '))}</span>` : ''}</div>
+        ${n.unhealthy.length ? `<span class="ha-warn"> · remediating ${escHtml(n.unhealthy.join(', '))}</span>` : ''}
+        ${n.phase ? '' : `<div class="ha-warn">No Node Health Check operator has picked up this NHC, so it remediates nothing. Check that the operator is installed and running in this cluster.</div>`}</div>
         <span class="nhc-actions" data-context="${escHtml(scope.context)}" data-name="${escHtml(n.name)}">
           <button class="btn" onclick="editNhc(this.parentNode.dataset)">Edit</button>
           <button class="btn danger" onclick="deleteNhc(this.parentNode.dataset)">Delete</button></span></div>`).join('');
