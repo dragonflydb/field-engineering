@@ -1522,9 +1522,10 @@ def scope_status(scope, servers):
     url = urllib.parse.urlsplit(server or "")
     status = {**scope, "server": server, "link": link(url.hostname, url.port or 443) if url.hostname else None}
     nhcs = k8s.attempt(lambda: k8s.read_nhcs(scope["context"]))
+    medik8s = k8s.attempt(lambda: k8s.read_medik8s(scope["context"]))
     try:
         return {**status, "error": None, "instances": k8s.instances(scope, nhcs),
-                "remediation": k8s.remediation_view(nhcs)}
+                "remediation": k8s.remediation_view(nhcs, medik8s)}
     except RuntimeError as e:
         return {**status, "error": str(e), "instances": []}
 
@@ -1812,6 +1813,44 @@ def api_k8s_nhc_preview():
     except RuntimeError as e:
         return json.dumps({"ok": False, "yaml": "", "error": stale(str(e))})
     return json.dumps({"ok": True, "yaml": text, "error": None})
+
+
+def medik8s_plan():
+    """The watched context and the objects that install its missing medik8s operators."""
+    context = ((request.json or {}).get("context") or "").strip()
+    if context not in {s["context"] for s in k8s_scopes}:
+        raise ValueError("pick a watched context")
+    state = k8s.read_medik8s(context)
+    if not state["olm"]:
+        raise ValueError("OLM is not installed in this cluster, so Fleet Manager cannot install the operators")
+    return context, k8s.medik8s_plan(context, state["operators"])
+
+
+@app.route("/api/k8s/medik8s/preview", method="POST")
+def api_k8s_medik8s_preview():
+    response.content_type = "application/json"
+    try:
+        context, objects = medik8s_plan()
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "yaml": "", "error": str(e)})
+    text = k8s.create(context, objects, "--dry-run=client", "-o", "yaml")
+    try:
+        k8s.apply(context, objects, "--dry-run=server")
+    except RuntimeError as e:
+        return json.dumps({"ok": False, "yaml": text, "error": str(e)})
+    return json.dumps({"ok": True, "yaml": text, "error": None})
+
+
+@app.route("/api/k8s/medik8s/install", method="POST")
+def api_k8s_medik8s_install():
+    response.content_type = "application/json"
+    try:
+        context, objects = medik8s_plan()
+        output = k8s.apply(context, objects)
+    except (ValueError, RuntimeError) as e:
+        return json.dumps({"ok": False, "error": str(e)})
+    k8s_wake.set()
+    return json.dumps({"ok": True, "output": output})
 
 
 @app.route("/api/k8s/nhc/create", method="POST")
@@ -3201,7 +3240,14 @@ K8S_HTML = """<!DOCTYPE html>
       <pre id="n-yaml" class="c-out" hidden></pre>
     </div>
   </details>
-  <div id="n-result" class="c-out" hidden></div></div>
+  <div id="n-result" class="c-out" hidden></div>
+  <div id="m-box" hidden style="margin-top:8px">
+    <div style="font-size:12px;color:#8b949e">OLM installs these Subscriptions and keeps the operators updated (installPlanApproval: Automatic). Self Node Remediation runs a privileged pod on every node and reboots a node it finds unhealthy, so the operators get their own namespace that allows privileged pods. Afterwards, point a NodeHealthCheck at its template.</div>
+    <pre id="m-yaml" class="c-out"></pre>
+    <div class="form-row"><button id="m-go" class="btn primary" disabled onclick="installMedik8s()">Install</button>
+      <button class="btn" onclick="placeMedik8s(null)">Cancel</button></div>
+    <div id="m-error" style="margin-top:8px;font-size:12px;color:#f85149;white-space:pre-wrap"></div>
+  </div></div>
 </div>
 """ + CRON_PRESETS + """<div id="scopes"><div class="section empty-state">Loading…</div></div>
 <div id="i-park" hidden><div id="i-panel">
@@ -3310,14 +3356,24 @@ function instanceRow(scope, i) {
 
 const NHC_BADGE = { active: 'ready', paused: 'busy', disabled: 'bad', silent: 'busy' };
 const MEDIK8S = 'https://github.com/medik8s/node-healthcheck-operator';
+const OLM_DOCS = 'https://olm.operatorframework.io/docs/getting-started/';
+const OPERATOR_NAMES = { 'node-healthcheck-operator': 'Node Health Check', 'self-node-remediation': 'Self Node Remediation' };
+const OPERATOR_BADGE = { running: 'ready', installing: 'busy', degraded: 'busy', missing: 'bad' };
 
 function remediationPanel(scope) {
   const r = scope.remediation;
   if (!r) return '';
   const add = r.installed ? `<button class="btn" data-context="${escHtml(scope.context)}" onclick="openNhc(this.dataset.context)">＋ NodeHealthCheck</button>` : '';
-  const body = r.error ? `<div style="color:#f85149">${escHtml(r.error)}</div>`
+  const ops = Object.entries(r.operators || {});
+  const missing = ops.some(([, op]) => op.state === 'missing');
+  const opsLine = !ops.length ? '' : `<div class="nhc-row"><div>Operators: ${ops.map(([p, op]) =>
+      `${escHtml(OPERATOR_NAMES[p] || p)} <span class="badge ${OPERATOR_BADGE[op.state]}" title="${escHtml(op.detail || '')}">${escHtml(op.state)}</span>`).join(' · ')}
+      ${ops.filter(([, op]) => op.detail).map(([p, op]) => `<div class="ha-warn">${escHtml(OPERATOR_NAMES[p] || p)}: ${escHtml(op.detail)}. Check the node agents' DaemonSet events, for example a PodSecurity refusal.</div>`).join('')}
+      ${missing && !r.olm ? `<div>Installing them needs OLM, which this cluster lacks. <a href="${OLM_DOCS}" target="_blank">Install OLM ↗</a>, then install them here.</div>` : ''}</div>
+      ${missing && r.olm ? `<span class="nhc-actions"><button class="btn" data-context="${escHtml(scope.context)}" onclick="openMedik8s(this.dataset.context)">Install…</button></span>` : ''}</div>`;
+  const body = opsLine + (r.error ? `<div style="color:#f85149">${escHtml(r.error)}</div>`
     : r.installed === false ? `medik8s is not installed in this cluster, so pods on a failed node stay stuck until the node is fenced or tainted node.kubernetes.io/out-of-service.
-      Node Health Check and a remediation operator such as Self Node Remediation install through OLM; Fleet Manager does not install them. <a href="${MEDIK8S}" target="_blank">medik8s docs ↗</a>`
+      <a href="${MEDIK8S}" target="_blank">medik8s docs ↗</a>`
     : !r.nhcs.length ? 'No NodeHealthChecks. Pods on a failed node stay stuck until the node is fenced or tainted node.kubernetes.io/out-of-service.'
     : r.nhcs.map(n => `<div class="nhc-row"><div><b style="color:#e6edf3">${escHtml(n.name)}</b>
         <span class="badge ${NHC_BADGE[n.state]}">${escHtml(n.phase || 'not running')}</span>
@@ -3326,7 +3382,7 @@ function remediationPanel(scope) {
         ${n.phase ? '' : `<div class="ha-warn">No Node Health Check operator has picked up this NHC, so it remediates nothing. Check that the operator is installed and running in this cluster.</div>`}</div>
         <span class="nhc-actions" data-context="${escHtml(scope.context)}" data-name="${escHtml(n.name)}">
           <button class="btn" onclick="editNhc(this.parentNode.dataset)">Edit</button>
-          <button class="btn danger" onclick="deleteNhc(this.parentNode.dataset)">Delete</button></span></div>`).join('');
+          <button class="btn danger" onclick="deleteNhc(this.parentNode.dataset)">Delete</button></span></div>`).join(''));
   return `<div class="nr"><div class="nr-head">Node remediation${add}</div>${body}<div class="nhc-slot" data-context="${escHtml(scope.context)}"></div></div>`;
 }
 
@@ -3353,10 +3409,11 @@ function render() {
   const panel = $('i-panel'), active = document.activeElement;
   const focused = (panel.contains(active) || $('n-create').contains(active)) && active;
   $('i-park').append(panel);
-  $('n-home').append($('n-create'), $('n-result'));
+  $('n-home').append($('n-create'), $('n-result'), $('m-box'));
   el.innerHTML = el.dataset.html = html;
   el.querySelector('.i-slot')?.append(panel);
   placeNhc(nhcAt);
+  placeMedik8s(mAt);
   const open = target && lastData.flatMap(s => s.context === target.context ? s.instances : [])
     .find(i => i.namespace === target.namespace && i.name === target.name);
   $('f-box').hidden = !(open && open.ready >= 2);
@@ -3668,6 +3725,35 @@ function placeNhc(context) {
   nhcAt = context;
   const slot = [...document.querySelectorAll('.nhc-slot')].find(s => s.dataset.context === context);
   (slot || $('n-home')).append($('n-create'), $('n-result'));
+}
+
+let mAt = null;  // context whose panel holds the install box
+
+function placeMedik8s(context) {
+  mAt = context;
+  const slot = [...document.querySelectorAll('.nhc-slot')].find(s => s.dataset.context === context);
+  $('m-box').hidden = !slot;
+  (slot || $('n-home')).append($('m-box'));
+}
+
+async function openMedik8s(context) {
+  placeMedik8s(context);
+  $('m-go').disabled = true;
+  $('m-yaml').textContent = '';
+  $('m-error').textContent = 'Reading the OLM catalog…';
+  const d = await api('POST', '/api/k8s/medik8s/preview', { context });
+  $('m-yaml').textContent = d.yaml || '';
+  $('m-error').textContent = d.error || '';
+  $('m-go').disabled = !d.ok;
+}
+
+async function installMedik8s() {
+  if (!confirm(`Install the medik8s operators in ${mAt}? Self Node Remediation reboots nodes it finds unhealthy.`)) return;
+  $('m-go').disabled = true;
+  $('m-error').textContent = 'Installing…';
+  const d = await api('POST', '/api/k8s/medik8s/install', { context: mAt });
+  if (d.ok) placeMedik8s(null);
+  else $('m-error').textContent = d.error;
 }
 
 function openNhc(context) {

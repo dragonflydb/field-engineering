@@ -342,12 +342,93 @@ def read_templates(context):
     return found
 
 
-def remediation_view(nhcs):
+# OLM package -> (name prefix of its Deployment and DaemonSet, whether it runs node agents)
+MEDIK8S = {"node-healthcheck-operator": ("node-healthcheck", False),
+           "self-node-remediation": ("self-node-remediation", True)}
+SUBSCRIPTION = "subscriptions.operators.coreos.com"
+# own namespace: OLM's "operators" enforces baseline, and SNR agents are privileged
+MEDIK8S_NAMESPACE = "medik8s"
+
+
+def ready_counts(context, kind, desired, ready):
+    """name -> (desired, ready) for every Deployment or DaemonSet."""
+    rows = kubectl("--context", context, "get", kind, "-A", "--no-headers",
+                   "-o", f"custom-columns=NAME:.metadata.name,DESIRED:{desired},READY:{ready}").split("\n")
+    count = lambda v: int(v) if v.isdigit() else 0
+    return {r.split()[0]: (count(r.split()[1]), count(r.split()[2])) for r in rows if len(r.split()) == 3}
+
+
+def operator_state(prefix, has_agents, subscribed, deployments, daemonsets):
+    """{state, detail}: running, degraded (agents not all ready), installing or missing."""
+    controller = [ready for name, (_, ready) in deployments.items() if name.startswith(prefix)]
+    if not any(controller):
+        return {"state": "installing" if subscribed else "missing", "detail": None}
+    agents = [counts for name, counts in daemonsets.items() if name.startswith(prefix)]
+    if has_agents and not agents:
+        return {"state": "installing", "detail": None}  # the controller creates them
+    desired, ready = sum(d for d, _ in agents), sum(r for _, r in agents)
+    if ready < desired:
+        return {"state": "degraded", "detail": f"{ready} of {desired} node agents ready"}
+    return {"state": "running", "detail": None}
+
+
+def read_medik8s(context):
+    """Each medik8s operator's state, and whether OLM is present."""
+    deployments = ready_counts(context, "deployments", ".spec.replicas", ".status.readyReplicas")
+    daemonsets = ready_counts(context, "daemonsets", ".status.desiredNumberScheduled", ".status.numberReady")
+    try:
+        subscribed = {s["spec"]["name"] for s in json.loads(
+            kubectl("--context", context, "get", SUBSCRIPTION, "-A", "-o", "json"))["items"]}
+        olm = True
+    except RuntimeError as e:
+        if ABSENT not in str(e):
+            raise
+        subscribed, olm = set(), False
+    return {"olm": olm, "operators": {package: operator_state(prefix, agents, package in subscribed, deployments, daemonsets)
+                                      for package, (prefix, agents) in MEDIK8S.items()}}
+
+
+def medik8s_plan(context, operators):
+    """Namespace, OperatorGroup and Subscriptions that install the missing operators, for kubectl apply."""
+    k = ("--context", context, "-n", MEDIK8S_NAMESPACE)
+    objects = [{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": MEDIK8S_NAMESPACE, "labels": {
+        "pod-security.kubernetes.io/enforce": "privileged", "pod-security.kubernetes.io/warn": "privileged"}}}]
+    groups = attempt(lambda: kubectl(*k, "get", "operatorgroups", "-o", "name").strip())
+    if isinstance(groups, RuntimeError) or not groups:
+        objects.append({"apiVersion": "operators.coreos.com/v1", "kind": "OperatorGroup",
+                        "metadata": {"name": "medik8s", "namespace": MEDIK8S_NAMESPACE}})
+    for package, op in operators.items():
+        if op["state"] != "missing":
+            continue
+        found = [attempt(lambda ns=ns: json.loads(kubectl("--context", context, "-n", ns, "get", "packagemanifest",
+                                                          package, "-o", "json")))
+                 for ns in ("olm", "openshift-marketplace")]
+        manifest = next((m for m in found if isinstance(m, dict)), None)
+        if not manifest:
+            raise ValueError(f"No OLM catalog in this cluster offers {package}")
+        status = manifest["status"]
+        objects.append({"apiVersion": "operators.coreos.com/v1alpha1", "kind": "Subscription",
+                        "metadata": {"name": package, "namespace": MEDIK8S_NAMESPACE},
+                        "spec": {"name": package, "channel": status["defaultChannel"], "installPlanApproval": "Automatic",
+                                 "source": status["catalogSource"], "sourceNamespace": status["catalogSourceNamespace"]}})
+    if not any(o["kind"] == "Subscription" for o in objects):
+        raise ValueError("Both medik8s operators are already installed or installing")
+    return objects
+
+
+def apply(context, objects, *flags):
+    """kubectl apply, so an existing namespace gains the labels."""
+    doc = json.dumps({"apiVersion": "v1", "kind": "List", "items": objects})
+    return kubectl("--context", context, "apply", *flags, "-f", "-", input=doc)
+
+
+def remediation_view(nhcs, medik8s=None):
     """The per-context Node remediation panel."""
+    ops = medik8s if isinstance(medik8s, dict) else {"olm": None, "operators": {}}
     if isinstance(nhcs, RuntimeError):
-        return {"installed": None, "error": str(nhcs), "nhcs": []}
+        return {"installed": None, "error": str(nhcs), "nhcs": [], **ops}
     if nhcs is None:
-        return {"installed": False, "error": None, "nhcs": []}
+        return {"installed": False, "error": None, "nhcs": [], **ops}
     rows = []
     for n in nhcs:
         status, template = n.get("status") or {}, n["spec"].get("remediationTemplate") or {}
@@ -357,7 +438,7 @@ def remediation_view(nhcs):
                      "selector": selector_text(n["spec"].get("selector") or {}), "min_healthy": n["spec"].get("minHealthy"),
                      "template": f"{template.get('kind')}/{template.get('name')}" if template else None,
                      "resource_version": n["metadata"].get("resourceVersion"), "form": nhc_form(n["spec"])})
-    return {"installed": True, "error": None, "nhcs": rows}
+    return {"installed": True, "error": None, "nhcs": rows, **ops}
 
 
 NODE_DOWN_TAINTS = ("node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable")
