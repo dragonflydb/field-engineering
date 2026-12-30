@@ -482,6 +482,24 @@ def replication(n):
             "upstream_writing": upstream_writing(info, trend["still_seconds"]), **trend}
 
 
+def replication_map(key):
+    """Replication tree from key's topmost upstream down, built from the latest poll."""
+    up = {k: (i["master_host"], int(i["master_port"])) for k, i in last_info.items() if i["role"] != "master"}
+    root, seen = key, {key}
+    while root in up and up[root] not in seen:
+        root = up[root]
+        seen.add(root)
+
+    def branch(k, path):
+        info = last_info.get(k) or {}
+        kids = sorted(c for c, u in up.items() if u == k and c not in path)
+        return {"id": f"{k[0]}:{k[1]}", "here": k == key, "polled": bool(info), "role": info.get("role"),
+                "link": info.get("master_link_status"),
+                "unlisted": max(info.get("connected_slaves", 0) - len(kids), 0),
+                "children": [branch(c, path | {c}) for c in kids]}
+    return branch(root, {root})
+
+
 def upstream_writing(info, still_seconds):
     """Whether a polled upstream took writes while the offset sat still; None if unknown."""
     polls = still_seconds // POLL_SECONDS
@@ -1290,7 +1308,8 @@ def api_node_metrics(host, port):
     if not n:
         return json.dumps({"error": f"{host}:{port} is not in the node list or a watched Kubernetes pod"})
     return json.dumps({"metrics": metric_defs(ALL_METRICS), "node": node_metrics(n, ALL_METRICS),
-                       "replication": replication(n), "persistence": persistence(n)})
+                       "replication": replication(n), "replication_map": replication_map((host, port)),
+                       "persistence": persistence(n)})
 
 
 @app.route("/node/<host>/<port:int>")
@@ -2194,6 +2213,24 @@ NODE_HTML = """<!DOCTYPE html>
   .tile-value { font-size: 20px; }
   .spark { height: 60px; }
   table { max-width: 720px; }
+  .rmap { overflow-x: auto; padding-bottom: 4px; }
+  .rmap ul { display: flex; justify-content: center; margin: 0; padding: 20px 0 0; position: relative; }
+  .rmap > ul { padding-top: 0; justify-content: flex-start; }
+  .rmap li { list-style: none; position: relative; padding: 20px 8px 0; text-align: center; }
+  .rmap li::before, .rmap li::after { content: ''; position: absolute; top: 0; right: 50%; width: 50%; height: 20px; border-top: 1px solid #484f58; }
+  .rmap li::after { right: auto; left: 50%; border-left: 1px solid #484f58; }
+  .rmap li:only-child::before, .rmap li:only-child::after { display: none; }
+  .rmap li:only-child { padding-top: 0; }
+  .rmap li:first-child::before, .rmap li:last-child::after { border: 0 none; }
+  .rmap li:last-child::before { border-right: 1px solid #484f58; }
+  .rmap ul ul::before { content: ''; position: absolute; top: 0; left: 50%; height: 20px; border-left: 1px solid #484f58; }
+  .rnode { display: inline-block; padding: 6px 10px; border: 1px solid #30363d; border-radius: 6px; background: #161b22; color: #c9d1d9; text-decoration: none; font-size: 12px; white-space: nowrap; }
+  .rnode b, .rnode span { display: block; }
+  .rnode span { color: #8b949e; font-size: 11px; }
+  a.rnode:hover { border-color: #8b949e; }
+  .rnode.here { border-color: #58a6ff; box-shadow: 0 0 0 1px #58a6ff; }
+  .rnode.warn { border-color: #d29922; }
+  .rnode.off { border-style: dashed; }
   .repl-warn { max-width: 720px; margin-top: 8px; padding: 8px 10px; border: 1px solid #d29922; border-radius: 6px; color: #d29922; font-size: 13px; }
 </style>
 </head>
@@ -2202,6 +2239,10 @@ NODE_HTML = """<!DOCTYPE html>
 <div class="section">
   <h2>All Metrics &nbsp;<span id="node-status" style="font-size:11px;color:#484f58;text-transform:none;letter-spacing:0"></span></h2>
   <div id="tiles" class="tiles"><div class="empty-state">Loading…</div></div>
+</div>
+<div class="section">
+  <h2>Replication map</h2>
+  <div id="rmap"><div class="empty-state">Loading…</div></div>
 </div>
 <div class="section">
   <h2>Replication</h2>
@@ -2226,8 +2267,29 @@ async function refresh() {
   $('node-status').title = r ? r.detail : '';
   $('tiles').innerHTML = tiles(d.metrics, d.node);
   series = d.node.series;
+  $('rmap').innerHTML = mapHtml(d.replication_map);
   $('replication').innerHTML = replicationHtml(d.replication);
   $('persistence').innerHTML = persistenceHtml(d.persistence);
+}
+
+function mapHtml(t) {
+  if (!t.children.length && !t.unlisted && t.here)
+    return `<div class="empty-state">${t.polled ? 'No upstream and no replicas.' : 'No replication data: the node is down or has not been polled yet.'}</div>`;
+  const box = t => {
+    const cls = ['rnode', t.here && 'here', t.link && t.link !== 'up' && 'warn', !t.polled && 'off'].filter(Boolean).join(' ');
+    const role = !t.polled ? 'not polled' : t.role === 'master' ? 'master' : `replica · link ${t.link}`;
+    const label = `<b>${escHtml(t.id)}</b><span>${escHtml(role)}</span>`;
+    const at = t.id.lastIndexOf(':');
+    return t.polled && !t.here
+      ? `<a class="${cls}" href="/node/${encodeURIComponent(t.id.slice(0, at))}/${t.id.slice(at + 1)}">${label}</a>`
+      : `<div class="${cls}">${label}</div>`;
+  };
+  const li = t => {
+    const kids = t.children.map(li);
+    if (t.unlisted) kids.push(`<li><div class="rnode off"><span>+${t.unlisted} not in the node list</span></div></li>`);
+    return `<li>${box(t)}${kids.length ? `<ul>${kids.join('')}</ul>` : ''}</li>`;
+  };
+  return `<div class="rmap"><ul>${li(t)}</ul></div>`;
 }
 
 function persistenceHtml(p) {
