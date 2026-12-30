@@ -1,6 +1,6 @@
 **This application is provided as an example and demonstration for users wishing to monitor and deploy multiple Dragonfly instances.  It is NOT SUPPORTED by the core Dragonfly team but will continue to be updated and enriched by the field team on a BEST EFFORT basis so that it can be useful to Dragonfly users.**
 
-![Dragonfly Fleet Manager](images/2026-12-17-FleetManager.png)
+![Dragonfly Fleet Manager home page](images/2026-12-29-home.png)
 
 # Dragonfly Fleet Manager
 
@@ -36,6 +36,8 @@ uv run app.py --bottle_listen_port 8011
 ## pages
 
 The home page, http://localhost:8080/ by default, links to two pages. "Manage Kubernetes →" opens `/k8s` for Dragonfly instances run by the dragonfly-operator. "Manage Other →" opens `/other` for everything else: local processes, containers, remote VMs over ssh, and existing instances you add. Each link shows a live summary, such as `1 context watched · 1 instance · 3 of 3 pods ready` or `2 instances · 1 up · 1 down`, with problems in amber. The home page also shows the fleet's total vCPU (see "Kubernetes (dragonfly-operator)" below). Each page's "← Fleet" link returns to the home page. The sections below up to "Kubernetes (dragonfly-operator)" describe the Other page.
+
+![Other page with a master and a replica container](images/2026-12-29-other.png)
 
 ## cluster mode
 
@@ -114,6 +116,8 @@ A restarted replica resumes at its upstream's offset and resets its reconnect co
 Each node in the node list, and each Kubernetes context's API server, shows how this app reaches it. "LAN" means a private address. An amber "WAN" means a public address, so expect latency and dropped connections. An amber "tunnel" means a loopback port held by an `ssh` process, such as `ssh -L`, so metrics stop when the tunnel drops. Other loopback addresses show no badge. Hover over a badge to see the address or the listening process. The app checks each address once a minute.
 
 ## Kubernetes (dragonfly-operator)
+
+![Kubernetes page with an instance's HA checks, pod metrics and node remediation](images/2026-12-29-kubernetes.png)
 
 "Manage Kubernetes →" on the home page opens a page that lists the Dragonfly instances managed by the [dragonfly-operator](https://github.com/dragonflydb/dragonfly-operator), that is, the resources of kind `Dragonfly` (`dragonflies.dragonflydb.io`). Pick a kube context, a namespace (blank means `default`, `*` means all namespaces), and click "Add". The app saves the watched contexts to `k8s.json` and refreshes them every 5 seconds.
 
