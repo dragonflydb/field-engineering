@@ -371,6 +371,7 @@ DETAIL_METRICS = {
     # a replica's offset counts the writes it has applied; masters do not report one
     "repl_offset": Metric("Replication offset", "", None, None, lambda cur, prev, dt: cur["slave_repl_offset"]),
     "replicated_per_sec": Metric("Replicated writes/sec", "", None, None, per_second("slave_repl_offset")),
+    "writes_per_sec": Metric("Writes/sec", "", None, None, per_second("keyspace_mutations")),
     "ssd_used": Metric("SSD used (bytes)", "B", None, None, lambda cur, prev, dt: cur["tiered_allocated_bytes"]),
     "ssd_entries": Metric("Entries on SSD", "", None, None, lambda cur, prev, dt: cur["tiered_entries"]),
     "ssd_writes_per_sec": Metric("SSD offloads/sec", "", None, None, per_second("tiered_total_stashes")),
@@ -473,11 +474,20 @@ def replication(n):
         return None
     if info["role"] == "master":
         return {"role": "master", "replicas": replicas_of(info)}
+    trend = offset_trend([s["repl_offset"] for s in history.get(node_key(n), [])])
     return {"role": "replica", "upstream": f"{info['master_host']}:{info['master_port']}",
             "link": info.get("master_link_status"), "last_io_seconds": info.get("master_last_io_seconds_ago"),
             "syncing": bool(info.get("master_sync_in_progress")), "offset": info.get("slave_repl_offset"),
             "psync_attempts": info.get("psync_attempts"), "psync_successes": info.get("psync_successes"),
-            **offset_trend([s["repl_offset"] for s in history.get(node_key(n), [])])}
+            "upstream_writing": upstream_writing(info, trend["still_seconds"]), **trend}
+
+
+def upstream_writing(info, still_seconds):
+    """Whether a polled upstream took writes while the offset sat still; None if unknown."""
+    polls = still_seconds // POLL_SECONDS
+    samples = list(history.get((info["master_host"], int(info["master_port"])), []))[-polls:] if polls else []
+    rates = [s["writes_per_sec"] for s in samples if s["writes_per_sec"] is not None]
+    return any(rates) if rates else None
 
 
 def prune_snapshots(n, keep):
@@ -2267,8 +2277,10 @@ function replicationHtml(r) {
       ['Reconnects (partial / attempted)', `${r.psync_successes} / ${r.psync_attempts}`],
     ]);
     const warnings = [];
-    if (r.link === 'up' && r.still_seconds >= STALL_SECONDS)
-      warnings.push(`Offset has not moved for ${fmt(r.still_seconds, 's')}. If ${r.upstream} is taking writes, replication has stalled.`);
+    if (r.link === 'up' && r.still_seconds >= STALL_SECONDS && r.upstream_writing !== false)
+      warnings.push(r.upstream_writing
+        ? `Offset has not moved for ${fmt(r.still_seconds, 's')} while ${r.upstream} took writes: replication has stalled.`
+        : `Offset has not moved for ${fmt(r.still_seconds, 's')}. If ${r.upstream} is taking writes, replication has stalled.`);
     if (r.link !== 'up')
       warnings.push(`Link to ${r.upstream} is ${r.link}.`);
     if (r.resync_seconds_ago !== null)

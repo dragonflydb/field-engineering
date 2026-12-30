@@ -107,7 +107,7 @@ A replica that other nodes replicate from does not list those replicas in its ow
 
 A replica's offset (`slave_repl_offset`) counts the writes it has applied, so it only means something when compared across samples. The replica's detail page compares the samples from its 5-minute history:
 - **Rate**: "Replicated writes/sec" is the change in offset between polls divided by the time between them.
-- **Stall**: the offset stays still when the upstream takes no writes. If the link is up and the offset has not moved for 60 seconds, the page warns that replication has stalled if the upstream is taking writes. The link can stay `up` while the upstream is frozen, so link status alone does not reveal a stall.
+- **Stall**: the offset stays still when the upstream takes no writes. If the link is up and the offset has not moved for 60 seconds, the page checks the upstream's "Writes/sec" (from `keyspace_mutations`) over that time. It warns that replication has stalled if the upstream took writes, and stays quiet if it took none. When the upstream is not in the node list under the address the replica uses, the page cannot tell, so it warns that replication has stalled if the upstream is taking writes. The link can stay `up` while the upstream is frozen, so link status alone does not reveal a stall.
 - **Full resync**: if the offset goes backwards, the replica reconnected and probably did a full resync; this happens, for example, when the upstream restarts. The page warns how long ago it happened.
 - **Reconnects**: when `psync_attempts` exceeds `psync_successes`, the page warns how many reconnects fell back to a full sync instead of resuming with a partial sync.
 
